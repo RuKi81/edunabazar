@@ -7,14 +7,10 @@ import urllib.parse
 
 import requests
 from django.conf import settings
-from django.contrib.auth.hashers import make_password
 from django.http import HttpRequest, HttpResponse
-from django.shortcuts import redirect, render
-from django.utils import timezone
+from django.shortcuts import redirect
 
-from ..constants import USER_STATUS_ACTIVE
 from ..models import LegacyUser, SocialAccount
-from .helpers import _get_current_legacy_user, _no_store
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +25,8 @@ def _login_social_user(request: HttpRequest, user: LegacyUser, next_url: str = '
 def _find_or_start_social(request, provider, provider_uid, profile: dict):
     """
     If SocialAccount exists — log in.
-    Otherwise store profile in session and redirect to complete-profile page.
+    Otherwise (no linked account, no user with that email) send the visitor
+    to email registration — sign-up via social networks is disabled.
     """
     try:
         sa = SocialAccount.objects.select_related('user').get(
@@ -57,18 +54,12 @@ def _find_or_start_social(request, provider, provider_uid, profile: dict):
         except LegacyUser.DoesNotExist:
             pass
 
-    # New user — save to session, redirect to complete profile
-    request.session['oauth_profile'] = {
-        'provider': provider,
-        'provider_uid': str(provider_uid),
-        'name': profile.get('name', ''),
-        'email': email,
-        'phone': profile.get('phone', ''),
-        'access_token': profile.get('access_token', ''),
-        'extra_data': profile,
-    }
-    request.session.modified = True
-    return redirect('/oauth/complete/')
+    # New user — registration is by email only
+    url = '/register/email/?social=1'
+    next_url = request.session.pop('oauth_next', '')
+    if next_url:
+        url += '&next=' + urllib.parse.quote(next_url)
+    return redirect(url)
 
 
 # ─── VK ID (id.vk.com, PKCE) ─────────────────────────────────────────────
@@ -124,7 +115,7 @@ def oauth_vk_callback(request: HttpRequest) -> HttpResponse:
     error = request.GET.get('error')
     if error:
         logger.warning('VK ID error: %s — %s', error, request.GET.get('error_description', ''))
-        return redirect('/register/')
+        return redirect('/login/')
 
     code = request.GET.get('code', '')
     device_id = request.GET.get('device_id', '')
@@ -132,7 +123,7 @@ def oauth_vk_callback(request: HttpRequest) -> HttpResponse:
 
     if not code or state != request.session.pop('oauth_state', ''):
         logger.warning('VK ID: missing code or state mismatch')
-        return redirect('/register/')
+        return redirect('/login/')
 
     code_verifier = request.session.pop('oauth_code_verifier', '')
 
@@ -150,14 +141,14 @@ def oauth_vk_callback(request: HttpRequest) -> HttpResponse:
         data = resp.json()
     except Exception:
         logger.exception('VK ID token exchange failed')
-        return redirect('/register/')
+        return redirect('/login/')
 
     access_token = data.get('access_token', '')
     vk_user_id = data.get('user_id')
 
     if not access_token or not vk_user_id:
         logger.warning('VK ID: no access_token/user_id: %s', data)
-        return redirect('/register/')
+        return redirect('/login/')
 
     # Fetch user profile via VK ID user_info endpoint
     name = ''
@@ -184,82 +175,3 @@ def oauth_vk_callback(request: HttpRequest) -> HttpResponse:
         'access_token': access_token,
     }
     return _find_or_start_social(request, SocialAccount.PROVIDER_VK, str(vk_user_id), profile)
-
-
-# ─── Complete profile ────────────────────────────────────────────────────
-
-def oauth_complete(request: HttpRequest) -> HttpResponse:
-    """Page where social-auth user fills in missing username/email."""
-    oauth_profile = request.session.get('oauth_profile')
-    if not oauth_profile:
-        return redirect('/register/')
-
-    errors = {}
-
-    if request.method == 'POST':
-        username = (request.POST.get('username') or '').strip()
-        email = (request.POST.get('email') or '').strip().lower()
-        name = (request.POST.get('name') or '').strip()
-        phone = (request.POST.get('phone') or '').strip()
-
-        if not username:
-            errors['username'] = 'Введите username'
-        if not email:
-            errors['email'] = 'Введите email'
-
-        if username and LegacyUser.objects.filter(username=username).exists():
-            errors['username'] = 'Этот username уже занят'
-        if email and LegacyUser.objects.filter(email=email).exists():
-            errors['email'] = 'Этот email уже зарегистрирован'
-
-        if not errors:
-            now = timezone.now()
-            pw_hash = make_password(secrets.token_urlsafe(12))
-            auth_key = secrets.token_hex(16)[:32]
-
-            new_user = LegacyUser.objects.create(
-                type=0,
-                username=username,
-                auth_key=auth_key,
-                password_hash=pw_hash,
-                email=email,
-                currency='RU',
-                name=name,
-                address='',
-                phone=phone,
-                inn='',
-                status=USER_STATUS_ACTIVE,
-                created_at=now,
-                updated_at=now,
-                contacts='',
-            )
-
-            SocialAccount.objects.create(
-                user=new_user,
-                provider=oauth_profile['provider'],
-                provider_uid=oauth_profile['provider_uid'],
-                access_token=oauth_profile.get('access_token', ''),
-                extra_data=oauth_profile.get('extra_data', {}),
-            )
-
-            request.session.pop('oauth_profile', None)
-            next_url = request.session.pop('oauth_next', '')
-            return _login_social_user(request, new_user, next_url)
-
-    # Pre-fill from social profile
-    form = {
-        'username': request.POST.get('username', '') if request.method == 'POST' else '',
-        'email': request.POST.get('email', '') if request.method == 'POST' else (oauth_profile.get('email') or ''),
-        'name': request.POST.get('name', '') if request.method == 'POST' else (oauth_profile.get('name') or ''),
-        'phone': request.POST.get('phone', '') if request.method == 'POST' else (oauth_profile.get('phone') or ''),
-    }
-
-    provider_label = 'VK ID'
-
-    resp = render(request, 'legacy/oauth_complete.html', {
-        'errors': errors,
-        'form': form,
-        'provider_label': provider_label,
-        'legacy_user': _get_current_legacy_user(request),
-    })
-    return _no_store(resp)

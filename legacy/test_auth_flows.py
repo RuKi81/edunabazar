@@ -2,8 +2,8 @@
 Тесты полных сценариев регистрации и восстановления доступа
 (``legacy/views/auth.py``) — страховочная сетка перед рефакторингом.
 
-Покрывается: SMS-регистрация (запрос кода → подтверждение), email-регистрация,
-антиспам (honeypot + time-trap), lockout логина, защита от open redirect,
+Покрывается: email-регистрация (единственный способ), вход через соцсеть без
+регистрации, lockout логина, защита от open redirect,
 set-password токен (выдача, повторное использование, валидация пароля).
 """
 import hashlib
@@ -14,7 +14,7 @@ from django.test import Client, TestCase, override_settings
 from django.utils import timezone
 
 from .constants import USER_STATUS_ACTIVE
-from .models import LegacyUser
+from .models import LegacyUser, SocialAccount
 from .views.helpers import _ANTISPAM_SECRET, _make_set_password_token
 
 
@@ -72,113 +72,6 @@ class LoginLockoutTests(TestCase):
         })
         self.assertEqual(resp.status_code, 302)
         self.assertEqual(resp.url, '/adverts/')
-
-
-class SmsRegistrationTests(TestCase):
-    def setUp(self):
-        self.client = Client()
-
-    def _request_code(self, phone='+79001234567'):
-        with mock.patch('legacy.views.auth.send_otp', return_value=True) as m:
-            resp = self.client.post(
-                '/register/sms/', {'phone': phone, **_antispam_fields()},
-            )
-        return resp, m
-
-    def test_request_code_success(self):
-        resp, send_mock = self._request_code()
-        self.assertEqual(resp.status_code, 302)
-        self.assertEqual(resp.url, '/register/sms/confirm/')
-        send_mock.assert_called_once()
-        state = self.client.session.get('sms_register')
-        self.assertEqual(state['phone'], '+79001234567')
-        self.assertEqual(len(state['code']), 6)
-
-    def test_request_code_duplicate_phone(self):
-        _make_user(phone='+79001234567')
-        resp, send_mock = self._request_code()
-        self.assertContains(resp, 'уже зарегистрирован')
-        send_mock.assert_not_called()
-
-    def test_antispam_honeypot_blocks(self):
-        fields = _antispam_fields()
-        fields['website'] = 'http://spam.example.com'
-        with mock.patch('legacy.views.auth.send_otp', return_value=True) as m:
-            resp = self.client.post(
-                '/register/sms/', {'phone': '+79001234567', **fields},
-            )
-        self.assertEqual(resp.status_code, 302)
-        self.assertEqual(resp.url, '/register/sms/')
-        self.assertIsNone(self.client.session.get('sms_register'))
-        m.assert_not_called()
-
-    def test_antispam_too_fast_blocks(self):
-        with mock.patch('legacy.views.auth.send_otp', return_value=True):
-            resp = self.client.post(
-                '/register/sms/',
-                {'phone': '+79001234567', **_antispam_fields(age_seconds=0)},
-            )
-        self.assertEqual(resp.status_code, 302)
-        self.assertIsNone(self.client.session.get('sms_register'))
-
-    def _confirm_payload(self, code, **overrides):
-        data = {
-            'code': code,
-            'username': 'newuser',
-            'email': 'new@test.com',
-            'name': 'Новый',
-            'address': '',
-        }
-        data.update(overrides)
-        return data
-
-    def test_confirm_success_creates_user(self):
-        self._request_code()
-        code = self.client.session['sms_register']['code']
-        resp = self.client.post('/register/sms/confirm/', self._confirm_payload(code))
-        self.assertEqual(resp.status_code, 302)
-        user = LegacyUser.objects.get(username='newuser')
-        self.assertEqual(user.phone, '+79001234567')
-        self.assertEqual(user.email, 'new@test.com')
-        self.assertEqual(user.status, USER_STATUS_ACTIVE)
-        self.assertEqual(self.client.session.get('legacy_user_id'), user.pk)
-        self.assertIsNone(self.client.session.get('sms_register'))
-
-    def test_confirm_wrong_code(self):
-        self._request_code()
-        resp = self.client.post('/register/sms/confirm/', self._confirm_payload('000000'))
-        # 000000 может совпасть со сгенерированным — исключаем ложный провал
-        if self.client.session['sms_register']['code'] != '000000':
-            self.assertContains(resp, 'Неверный код')
-            self.assertFalse(LegacyUser.objects.filter(username='newuser').exists())
-            self.assertEqual(
-                self.client.session['sms_register']['verify_attempts'], 1,
-            )
-
-    def test_confirm_without_requesting_code(self):
-        resp = self.client.post('/register/sms/confirm/', self._confirm_payload('123456'))
-        self.assertContains(resp, 'Сначала запросите SMS-код')
-
-    def test_confirm_expired_code(self):
-        self._request_code()
-        session = self.client.session
-        state = session['sms_register']
-        stale = timezone.now() - timezone.timedelta(minutes=10)
-        state['created_at'] = stale.isoformat()
-        session['sms_register'] = state
-        session.save()
-        resp = self.client.post(
-            '/register/sms/confirm/', self._confirm_payload(state['code']),
-        )
-        self.assertContains(resp, 'Код устарел')
-
-    def test_confirm_duplicate_username(self):
-        _make_user(username='newuser', email='other@test.com')
-        self._request_code()
-        code = self.client.session['sms_register']['code']
-        resp = self.client.post('/register/sms/confirm/', self._confirm_payload(code))
-        self.assertContains(resp, 'username уже занят')
-        self.assertEqual(LegacyUser.objects.filter(username='newuser').count(), 1)
 
 
 class EmailRegistrationTests(TestCase):
@@ -293,3 +186,66 @@ class SetPasswordOpenRedirectTests(TestCase):
         )
         self.assertEqual(resp.status_code, 302)
         self.assertEqual(resp.url, '/adverts/')
+
+
+class RegisterEntryTests(TestCase):
+    def test_register_redirects_to_email_form(self):
+        resp = Client().get('/register/?next=/me/')
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(resp.url, '/register/email/?next=/me/')
+
+    def test_other_registration_methods_removed(self):
+        for url in ('/register/sms/', '/register/sms/confirm/', '/oauth/complete/'):
+            self.assertEqual(Client().get(url).status_code, 404, url)
+
+    def test_email_form_offers_no_other_methods(self):
+        resp = Client().get('/register/email/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotContains(resp, '/oauth/')
+        self.assertNotContains(resp, '/register/sms/')
+
+    def test_menu_links_to_email_form(self):
+        self.assertContains(Client().get('/login/'), '/register/email/?next=')
+
+
+class SocialLoginTests(TestCase):
+    def setUp(self):
+        self.client = Client()
+
+    def _callback(self, email=''):
+        session = self.client.session
+        session['oauth_state'] = 'st'
+        session['oauth_next'] = '/me/'
+        session.save()
+        token = mock.Mock()
+        token.json.return_value = {'access_token': 'tok', 'user_id': 777}
+        info = mock.Mock()
+        info.json.return_value = {'user': {'first_name': 'A', 'last_name': 'B', 'email': email}}
+        with mock.patch('legacy.views.oauth.requests.post', side_effect=[token, info]):
+            return self.client.get(
+                '/oauth/vk/callback/', {'code': 'c', 'state': 'st', 'device_id': 'd'},
+            )
+
+    def test_unknown_social_user_sent_to_email_registration(self):
+        resp = self._callback(email='stranger@test.com')
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(resp.url, '/register/email/?social=1&next=/me/')
+        self.assertEqual(LegacyUser.objects.count(), 0)
+        self.assertEqual(SocialAccount.objects.count(), 0)
+        self.assertIsNone(self.client.session.get('legacy_user_id'))
+
+    def test_linked_account_logs_in(self):
+        user = _make_user()
+        SocialAccount.objects.create(
+            user=user, provider=SocialAccount.PROVIDER_VK, provider_uid='777',
+        )
+        resp = self._callback()
+        self.assertEqual(resp.url, '/me/')
+        self.assertEqual(self.client.session.get('legacy_user_id'), user.pk)
+
+    def test_existing_email_is_linked_and_logs_in(self):
+        user = _make_user(email='known@test.com')
+        resp = self._callback(email='known@test.com')
+        self.assertEqual(resp.url, '/me/')
+        self.assertEqual(self.client.session.get('legacy_user_id'), user.pk)
+        self.assertTrue(SocialAccount.objects.filter(user=user, provider_uid='777').exists())

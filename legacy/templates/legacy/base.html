@@ -283,7 +283,7 @@
             <li class="navmenu-elem"><a href="{% url 'legacy_me' %}">кабинет</a></li>
             <li class="navmenu-elem"><a href="{% url 'legacy_logout' %}">выход</a></li>
           {% else %}
-            <li class="navmenu-elem"><a href="{% url 'legacy_register_start' %}?next={{ request.path|urlencode }}">регистрация</a></li>
+            <li class="navmenu-elem"><a href="{% url 'legacy_register_email' %}?next={{ request.path|urlencode }}">регистрация</a></li>
             <li class="navmenu-elem"><a href="{% url 'legacy_login' %}?next={{ request.path }}">вход</a></li>
           {% endif %}
         </ul>
@@ -323,7 +323,7 @@
       <li><a href="{% url 'legacy_me' %}"><i class="material-icons">person</i>кабинет</a></li>
       <li><a href="{% url 'legacy_logout' %}"><i class="material-icons">exit_to_app</i>выход</a></li>
     {% else %}
-      <li><a href="{% url 'legacy_register_start' %}?next={{ request.path|urlencode }}"><i class="material-icons">person_add</i>регистрация</a></li>
+      <li><a href="{% url 'legacy_register_email' %}?next={{ request.path|urlencode }}"><i class="material-icons">person_add</i>регистрация</a></li>
       <li><a href="{% url 'legacy_login' %}?next={{ request.path }}"><i class="material-icons">login</i>вход</a></li>
     {% endif %}
   </ul>

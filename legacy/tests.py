@@ -864,7 +864,8 @@ class SmokeTests(TestCase):
 
     def test_register_page(self):
         resp = self.client.get('/register/')
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(resp['Location'], '/register/email/')
 
     def test_robots_txt(self):
         resp = self.client.get('/robots.txt')

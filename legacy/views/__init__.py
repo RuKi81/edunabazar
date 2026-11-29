@@ -44,8 +44,7 @@ from .map import (                                              # noqa: F401
 # ── auth ──────────────────────────────────────────────────────────────────
 from .auth import (                                             # noqa: F401
     legacy_login, legacy_logout,
-    legacy_register_start, legacy_register_email,
-    legacy_register_sms, legacy_register_sms_confirm,
+    legacy_register_email,
     legacy_set_password, change_password,
 )
 
@@ -70,10 +69,7 @@ from .favorites import favorite_toggle, favorites_list          # noqa: F401
 from .regions import region_detail, region_list                  # noqa: F401
 
 # ── oauth (VK ID — единая авторизация VK / OK / Mail.ru) ─────────────────
-from .oauth import (                                             # noqa: F401
-    oauth_vk_start, oauth_vk_callback,
-    oauth_complete,
-)
+from .oauth import oauth_vk_start, oauth_vk_callback            # noqa: F401
 
 # ── email unsubscribe ─────────────────────────────────────────────────────
 from .email_unsub import email_unsubscribe                       # noqa: F401

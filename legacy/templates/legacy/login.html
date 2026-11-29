@@ -6,7 +6,7 @@
   <h1>Вход</h1>
 
   <div style="margin: 10px 0 16px;">
-    <a class="btn" href="{% url 'legacy_register_start' %}?next={{ next|urlencode }}">Регистрация</a>
+    <a class="btn" href="{% url 'legacy_register_email' %}?next={{ next|urlencode }}">Регистрация</a>
   </div>
 
   {% if error %}

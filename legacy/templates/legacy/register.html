@@ -5,6 +5,10 @@
 {% block content %}
   <h1>Регистрация</h1>
 
+  {% if request.GET.social %}
+    <p class="red-text">Аккаунт, привязанный к этой соцсети, не найден. Зарегистрируйтесь по email.</p>
+  {% endif %}
+
   <div class="card">
     <div class="card-content">
       <form method="post" class="auth-form">
@@ -44,6 +48,4 @@
   </div>
 
   <p><a href="{% url 'legacy_login' %}?next={{ request.GET.next|default:''|urlencode }}">← Уже есть аккаунт? Войти</a></p>
-  <p><a href="{% url 'legacy_register_start' %}?next={{ request.GET.next|default:''|urlencode }}">← Выбрать способ регистрации</a></p>
-  <p><a href="{% url 'legacy_register_sms' %}?next={{ request.GET.next|default:''|urlencode }}">Регистрация по телефону (SMS)</a></p>
 {% endblock %}
