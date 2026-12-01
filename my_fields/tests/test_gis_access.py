@@ -232,6 +232,8 @@ class GisAccessTestCase(TestCase):
         body = self.client.get(self.PAGE).content.decode()
         self.assertIn('data-layer="nspd_zu"', body)
         self.assertIn('/me/gis/nspd/36048/wms', body)
+        # Атрибуты участка по клику — WMS GetFeatureInfo через тот же прокси.
+        self.assertIn('REQUEST=GetFeatureInfo', body)
 
     # ── admin ──
     def test_admin_full_access(self):

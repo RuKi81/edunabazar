@@ -1148,7 +1148,7 @@
             </div>
             <span class="name">Земельные участки (НСПД)</span>
           </div>
-          <div class="gis-layer__meta">Росреестр · WMS · виден с z 11</div>
+          <div class="gis-layer__meta">Росреестр · WMS · с z 11 · клик — атрибуты</div>
         </div>
       </div>
 
@@ -2155,6 +2155,7 @@
     function applyLayerVisibility(key) {
       if (key === 'regions' && layerState.regions.visible) ensureRegionsLayers();
       if (key === 'nspd_zu' && layerState.nspd_zu.visible) ensureNspdZuLayer();
+      if (key === 'nspd_zu' && !layerState.nspd_zu.visible) clearNspdHighlight();
       var ids = STATIC_LAYER_IDS[key] || [];
       var v = layerState[key].visible ? 'visible' : 'none';
       ids.forEach(function (id) {
@@ -2526,6 +2527,129 @@
       var uprops = e.features[0].properties || {};
       renderUserfieldCard(uprops);
       /* Подсветка строки — в attrTableModule (см. ниже), без дублирования. */
+    });
+
+    /* Клик по слою НСПД: слой — картинка, объектов в нём нет, поэтому
+       участок под курсором спрашиваем у НСПД запросом WMS GetFeatureInfo
+       (через тот же прокси nginx). Векторные объекты под курсором имеют
+       приоритет: у них свои карточки, а НСПД лежит под ними. */
+    var NSPD_HL_SRC = 'nspd-zu-hl';
+    var nspdInfoSeq = 0;
+
+    function mercToLngLat(c) {
+      var R = 6378137;
+      return [c[0] / R * 180 / Math.PI,
+              (2 * Math.atan(Math.exp(c[1] / R)) - Math.PI / 2) * 180 / Math.PI];
+    }
+    function mercCoordsToLngLat(coords) {
+      return typeof coords[0] === 'number'
+        ? mercToLngLat(coords) : coords.map(mercCoordsToLngLat);
+    }
+    function clearNspdHighlight() {
+      nspdInfoSeq++;
+      var src = map.getSource(NSPD_HL_SRC);
+      if (src) src.setData({ type: 'FeatureCollection', features: [] });
+    }
+    function showNspdHighlight(geometry) {
+      if (!geometry || !geometry.coordinates) return;
+      var data = { type: 'Feature', properties: {}, geometry: {
+        type: geometry.type, coordinates: mercCoordsToLngLat(geometry.coordinates) } };
+      var src = map.getSource(NSPD_HL_SRC);
+      if (src) { src.setData(data); return; }
+      map.addSource(NSPD_HL_SRC, { type: 'geojson', data: data });
+      map.addLayer({
+        id: NSPD_HL_SRC, type: 'line', source: NSPD_HL_SRC,
+        layout: { 'line-join': 'round' },
+        paint: { 'line-color': '#ff6f00', 'line-width': 3 },
+      }, map.getLayer('snap-indicator') ? 'snap-indicator' : undefined);
+    }
+
+    function nspdVal(v) {
+      return (v == null || v === '' || v === '-') ? '—' : v;
+    }
+    function nspdNum(v, digits) {
+      return Number(v).toLocaleString('ru-RU', { maximumFractionDigits: digits });
+    }
+    function renderNspdCard(features) {
+      var o = (features[0].properties || {}).options || {};
+      var area = o.specified_area || o.land_record_area || o.declared_area || o.area;
+      var type = [o.land_record_type, o.land_record_subtype].filter(Boolean).join(', ');
+      var rows = [
+        ['Тип', nspdVal(type)],
+        ['Статус', nspdVal(o.status)],
+        ['Категория земель', nspdVal(o.land_record_category_type)],
+        ['ВРИ по документу', nspdVal(o.permitted_use_established_by_document)],
+        ['Площадь', area ? nspdNum(area / 10000, 2) + ' га (' + nspdNum(area, 0) + ' м²)' : '—'],
+        ['Кадастр. стоимость', o.cost_value ? nspdNum(o.cost_value, 2) + ' ₽' : '—'],
+        ['Собственность', nspdVal(o.ownership_type)],
+        ['Адрес', nspdVal(o.readable_address)],
+        ['Дата учёта', nspdVal(o.land_record_reg_date)],
+        ['Квартал', nspdVal(o.quarter_cad_number)],
+      ];
+      var others = features.slice(1).map(function (f) {
+        var p = f.properties || {};
+        return (p.options && p.options.cad_num) || p.label || p.descr;
+      }).filter(Boolean);
+      if (others.length) rows.push(['Ещё в точке', others.join(', ')]);
+      var title = o.cad_num || (features[0].properties || {}).label || '—';
+      infoEl.innerHTML =
+        '<div class="gis-info-card">' +
+          '<h4>Участок ' + esc(title) + '</h4>' +
+          '<dl>' + rows.map(function (r) {
+            return '<dt>' + esc(r[0]) + '</dt><dd>' + esc(r[1]) + '</dd>';
+          }).join('') + '</dl>' +
+        '</div>';
+    }
+    function renderNspdMessage(text) {
+      infoEl.innerHTML = '<div class="gis-info-empty">' + esc(text) + '</div>';
+    }
+
+    map.on('click', function (e) {
+      if (!layerState.nspd_zu.visible || !map.getLayer('nspd-zu')) return;
+      if (map.getZoom() < NSPD_ZU_MIN_ZOOM) return;
+      if (window.__gisSelectionActive()) return;
+      if (layerState.farmlands.editable || layerState.userfields.editable) return;
+      var mapEl = document.getElementById('gis-map');
+      if (mapEl && mapEl.classList.contains('gis-tool-active')) return;
+      if (drawAdded && draw.getMode() !== 'simple_select') return;
+      var vector = map.queryRenderedFeatures(e.point).filter(function (f) {
+        return f.source !== NSPD_HL_SRC;
+      });
+      if (vector.length) { clearNspdHighlight(); return; }
+
+      /* Окно 101×101 px вокруг клика, запрашиваем его центральный пиксель.
+         Разрешение — метры EPSG:3857 на пиксель карты (мир = 512 px при z0). */
+      var R = 6378137, half = 50;
+      var res = 2 * Math.PI * R / (512 * Math.pow(2, map.getZoom()));
+      var x = R * e.lngLat.lng * Math.PI / 180;
+      var y = R * Math.log(Math.tan(Math.PI / 4 + e.lngLat.lat * Math.PI / 360));
+      var d = (half + 0.5) * res;
+      var url = '/me/gis/nspd/36048/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetFeatureInfo'
+        + '&LAYERS=36048&QUERY_LAYERS=36048&STYLES=&FORMAT=image/png'
+        + '&INFO_FORMAT=application/json&CRS=EPSG:3857&FEATURE_COUNT=5'
+        + '&WIDTH=' + (2 * half + 1) + '&HEIGHT=' + (2 * half + 1)
+        + '&I=' + half + '&J=' + half
+        + '&BBOX=' + [x - d, y - d, x + d, y + d].join(',');
+
+      clearNspdHighlight();
+      var seq = nspdInfoSeq;
+      renderNspdMessage('Запрос в НСПД…');
+      apiFetch(url).then(function (r) {
+        if (seq !== nspdInfoSeq) return;
+        var feats = (r.ok && r.body && r.body.features) || [];
+        if (!r.ok) {
+          renderNspdMessage(r.status === 401 || r.status === 403
+            ? 'Нет доступа к слою НСПД — войдите заново.'
+            : 'НСПД не ответил (HTTP ' + r.status + '). Попробуйте ещё раз.');
+        } else if (!feats.length) {
+          renderNspdMessage('В этой точке участков НСПД нет.');
+        } else {
+          renderNspdCard(feats);
+          showNspdHighlight(feats[0].geometry);
+        }
+      }).catch(function () {
+        if (seq === nspdInfoSeq) renderNspdMessage('Не удалось связаться с НСПД.');
+      });
     });
 
     /* ──────────────────────── mapbox-gl-draw ──────────────────────── */
@@ -5729,6 +5853,9 @@
       });
       /* Подсветка выбранного объекта и snap-indicator — всегда наверху. */
       if (window.__gisUpRaiseHl) window.__gisUpRaiseHl();
+      if (map.getLayer('nspd-zu-hl')) {
+        try { map.moveLayer('nspd-zu-hl'); } catch (_) {}
+      }
       if (map.getLayer('snap-indicator')) {
         try { map.moveLayer('snap-indicator'); } catch (_) {}
       }
