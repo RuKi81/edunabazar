@@ -1133,6 +1133,23 @@
           </div>
           <div class="gis-layer__meta">Агрокосмос · GeoJSON · упрощение ≈200 м</div>
         </div>
+
+        <div class="gis-layer" data-layer="nspd_zu" draggable="true">
+          <div class="gis-layer__head">
+            <div class="gis-layer__controls">
+              <span class="gis-layer__grip" title="Перетащите, чтобы поменять порядок">⋮⋮</span>
+              <div class="gis-layer__icons">
+                <button class="gis-layer__btn" data-action="visibility" data-ord="0" type="button" title="Видимость">👁</button>
+              </div>
+              <div class="gis-layer__menu">
+                <button class="gis-layer__btn gis-layer__kebab" type="button" title="Действия">⋮</button>
+                <div class="gis-layer__menu-pop" hidden></div>
+              </div>
+            </div>
+            <span class="name">Земельные участки (НСПД)</span>
+          </div>
+          <div class="gis-layer__meta">Росреестр · WMS · виден с z 11</div>
+        </div>
       </div>
 
       <div id="gis-uploaded-layers"></div>
@@ -2058,6 +2075,7 @@
       farmlands:  { visible: false, editable: false },
       userfields: { visible: false, editable: false },
       regions:    { visible: false, editable: false },
+      nspd_zu:    { visible: false, editable: false },
     };
 
     /* Идентификаторы слоёв карты для каждой статической плашки. */
@@ -2065,6 +2083,7 @@
       farmlands:  ['farmlands-fill', 'farmlands-outline'],
       userfields: ['userfields-fill', 'userfields-outline'],
       regions:    ['regions-outline'],
+      nspd_zu:    ['nspd-zu'],
     };
 
     /* Границы субъектов РФ из Агрокосмоса (agrocosmos:api_regions).
@@ -2097,6 +2116,37 @@
         },
       }, before);
     }
+    /* Земельные участки ЕГРН — WMS НСПД (слой 36048), растровая картинка.
+       Напрямую из браузера НСПД не отдаёт (нужен свой Referer), поэтому
+       ходим через прокси nginx /me/gis/nspd/ (deploy/nginx.conf): он
+       подставляет Referer, кэширует тайлы и пускает только тех, у кого
+       есть доступ к этой странице. Источник добавляется лениво, как у
+       границ субъектов. Ниже z 11 слой не запрашивается: участки на
+       мелком масштабе нечитаемы, а нагрузка на НСПД — лишняя. */
+    var NSPD_ZU_MIN_ZOOM = 11;
+    var NSPD_ZU_TILES = location.origin + '/me/gis/nspd/36048/wms'
+      + '?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=36048&STYLES='
+      + '&FORMAT=image/png&TRANSPARENT=true&CRS=EPSG:3857'
+      + '&WIDTH=256&HEIGHT=256&BBOX={bbox-epsg-3857}';
+    function ensureNspdZuLayer() {
+      if (map.getSource('nspd-zu')) return;
+      if (!map.isStyleLoaded()) {
+        map.once('idle', function () { applyLayerVisibility('nspd_zu'); });
+        return;
+      }
+      map.addSource('nspd-zu', {
+        type: 'raster', tileSize: 256, minzoom: NSPD_ZU_MIN_ZOOM,
+        tiles: [NSPD_ZU_TILES], attribution: '© Росреестр, НСПД',
+      });
+      /* Картинку кладём под векторные слои (как загруженные растры). */
+      var before = map.getLayer('farmlands-fill') ? 'farmlands-fill' : undefined;
+      map.addLayer({
+        id: 'nspd-zu', type: 'raster', source: 'nspd-zu',
+        minzoom: NSPD_ZU_MIN_ZOOM,
+        layout: { visibility: 'none' },
+        paint: { 'raster-opacity': 0.85 },
+      }, before);
+    }
     /* Хук слоёв SHP — для массового переключения видимости,
        регистрируется модулем загрузки (см. ниже), чтобы «выключить
        все» доставал и до динамически добавленных слоёв. */
@@ -2104,6 +2154,7 @@
 
     function applyLayerVisibility(key) {
       if (key === 'regions' && layerState.regions.visible) ensureRegionsLayers();
+      if (key === 'nspd_zu' && layerState.nspd_zu.visible) ensureNspdZuLayer();
       var ids = STATIC_LAYER_IDS[key] || [];
       var v = layerState[key].visible ? 'visible' : 'none';
       ids.forEach(function (id) {
@@ -2131,6 +2182,7 @@
       setStaticLayerVisible('farmlands', vis);
       setStaticLayerVisible('userfields', vis);
       setStaticLayerVisible('regions', vis);
+      setStaticLayerVisible('nspd_zu', vis);
       if (typeof uploadedVisibilityHook === 'function') uploadedVisibilityHook(vis);
     }
 
@@ -5655,6 +5707,7 @@
       farmlands:  ['farmlands-fill', 'farmlands-outline'],
       userfields: ['userfields-fill', 'userfields-outline'],
       regions:    ['regions-outline'],
+      nspd_zu:    ['nspd-zu'],
     };
     /* Применить порядок DOM к z-order карты.
        Конвенция: первая строка в списке = верхний слой на карте.

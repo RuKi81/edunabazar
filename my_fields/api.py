@@ -3207,6 +3207,22 @@ def raster_tile(request: HttpRequest, pk: int, z: int, x: int,
     return resp
 
 
+@require_http_methods(['GET'])
+def nspd_tiles_auth(request: HttpRequest) -> HttpResponse:
+    """GET — гейт для nginx ``auth_request`` перед прокси тайлов НСПД.
+
+    Сами тайлы слоя «Земельные участки» (WMS НСПД) проксирует и кэширует
+    nginx (``location = /me/gis/nspd/36048/wms`` в ``deploy/nginx.conf``),
+    Django их не отдаёт. Этот эндпоинт только отвечает, можно ли пускать
+    запрос: ``204`` — да, ``401``/``403`` — нет (других кодов
+    ``auth_request`` не понимает). Доступ тот же, что у страницы ``/me/gis``.
+    """
+    gate = _require_gis_access(request, level='view')
+    if gate:
+        return gate
+    return HttpResponse(status=204)
+
+
 def _patch_raster_title(data, layer, update_fields):
     if 'title' not in data:
         return None

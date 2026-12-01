@@ -71,6 +71,9 @@ urlpatterns = [
     path('me/gis/api/rasters/<int:pk>/reprocess/', api.raster_reprocess, name='api_raster_reprocess'),
     path('me/gis/api/rasters/<int:pk>/', api.raster_layer_detail, name='api_raster_layer_detail'),
 
+    # ── Слой ЗУ из НСПД: гейт для nginx auth_request (тайлы проксирует nginx) ──
+    path('me/gis/api/nspd/auth/', api.nspd_tiles_auth, name='api_nspd_tiles_auth'),
+
     # ── UI ──
     path('me/fields/', views.fields_list_page, name='ui_fields_list'),
     path('me/fields/<int:pk>/', views.field_detail_page, name='ui_field_detail'),

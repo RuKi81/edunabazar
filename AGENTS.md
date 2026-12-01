@@ -26,6 +26,11 @@
   `agrocosmos/services/countries.py`. Выборки регионов без явной страны
   должны фильтроваться по России (`DEFAULT_COUNTRY`).
 
+- Слой «Земельные участки (НСПД)» на `/me/gis`: тайлы проксирует nginx
+  (`location = /me/gis/nspd/36048/wms` в `deploy/nginx.conf`, гейт —
+  `my_fields.api.nspd_tiles_auth` через `auth_request`). Локально без nginx
+  слой пустой; в браузерных тестах запросы `/me/gis/nspd/**` подменять.
+
 ## Деплой
 
 - Push в `main` → CI (flake8, тесты) → автодеплой на VM1; см. `ARCHITECTURE.md` §10.

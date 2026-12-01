@@ -209,6 +209,30 @@ class GisAccessTestCase(TestCase):
         self.assertNotIn('/me/gis/', body)
         self.assertEqual(self.client.get(self.PAGE).status_code, 404)
 
+    # ── Гейт nginx auth_request для прокси тайлов НСПД ──
+    # auth_request понимает только 2xx / 401 / 403 — другие коды дают 500.
+    NSPD_AUTH = '/me/gis/api/nspd/auth/'
+
+    def test_nspd_auth_anonymous_401(self):
+        self.assertEqual(self.client.get(self.NSPD_AUTH).status_code, 401)
+
+    def test_nspd_auth_without_grant_403(self):
+        self._login('nobody')
+        self.assertEqual(self.client.get(self.NSPD_AUTH).status_code, 403)
+
+    def test_nspd_auth_grant_holder_and_admin_204(self):
+        for role in ('viewer', 'perlayer', 'admin'):
+            self._login(role)
+            resp = self.client.get(self.NSPD_AUTH)
+            self.assertEqual(resp.status_code, 204, role)
+            self.assertEqual(resp.content, b'')
+
+    def test_gis_page_has_nspd_layer(self):
+        self._login('viewer')
+        body = self.client.get(self.PAGE).content.decode()
+        self.assertIn('data-layer="nspd_zu"', body)
+        self.assertIn('/me/gis/nspd/36048/wms', body)
+
     # ── admin ──
     def test_admin_full_access(self):
         self._login('admin')
