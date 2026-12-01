@@ -1041,12 +1041,12 @@
   <div class="gis-ui">
     <div id="gis-map"></div>
 
-    <!-- Coordinate search (раскрывается кнопкой-лупой в нижнем тулбаре) -->
+    <!-- Поиск по координатам или кадастровому номеру (раскрывается кнопкой-лупой в нижнем тулбаре) -->
     <div class="coord-search" id="coord-search">
       <input type="text" class="browser-default" id="coord-search-input"
-             placeholder="Широта, долгота (54.19, 37.61)"
-             title="Поддерживаются десятичные градусы (54.19, 37.61) и градусы/минуты/секунды (54°11'34″N 37°37'2″E)">
-      <button id="coord-search-btn" type="button" title="Перейти к координатам">Найти</button>
+             placeholder="Координаты или кадастровый номер"
+             title="Координаты: десятичные градусы (54.19, 37.61) или градусы/минуты/секунды (54°11'34″N 37°37'2″E). Кадастровый номер участка: 71:22:060301:95 — поиск в НСПД">
+      <button id="coord-search-btn" type="button" title="Перейти к координатам или найти участок по кадастровому номеру">Найти</button>
     </div>
 
     <aside class="gis-ui__left" id="gis-left">
@@ -1193,7 +1193,7 @@
     </aside>
 
     <div class="gis-toolbar" role="toolbar" aria-label="Инструменты редактирования">
-      <button id="gis-coord-toggle" type="button" title="Поиск по координатам">🔍</button>
+      <button id="gis-coord-toggle" type="button" title="Поиск по координатам или кадастровому номеру">🔍</button>
       <span class="sep"></span>
       <button id="gis-attrtable-toggle" type="button" title="Атрибутивная таблица активного слоя">▤</button>
       <span class="sep"></span>
@@ -1900,10 +1900,17 @@
       }
 
       function go() {
+        /* Кадастровый номер участка (71:22:060301:95) — ищем в НСПД. */
+        var cad = String(input.value || '').replace(/\s+/g, '');
+        if (/^\d{1,2}:\d{1,2}:\d{1,7}:\d+$/.test(cad)) {
+          input.style.borderColor = '#cfd8dc';
+          searchNspdByCadNum(cad);
+          return;
+        }
         var c = parseLatLng(input.value);
         if (!c) {
           input.style.borderColor = '#c62828';
-          input.title = 'Не удалось распознать координаты. Пример: 54.19, 37.61';
+          input.title = 'Не удалось распознать. Примеры: 54.19, 37.61 или 71:22:060301:95';
           return;
         }
         input.style.borderColor = '#cfd8dc';
@@ -2562,6 +2569,13 @@
         layout: { 'line-join': 'round' },
         paint: { 'line-color': '#ff6f00', 'line-width': 3 },
       }, map.getLayer('snap-indicator') ? 'snap-indicator' : undefined);
+      /* Участки без координат границ НСПД отдаёт точкой. */
+      map.addLayer({
+        id: NSPD_HL_SRC + '-pt', type: 'circle', source: NSPD_HL_SRC,
+        filter: ['==', '$type', 'Point'],
+        paint: { 'circle-radius': 7, 'circle-color': '#ff6f00',
+                 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 },
+      }, map.getLayer('snap-indicator') ? 'snap-indicator' : undefined);
     }
 
     function nspdVal(v) {
@@ -2602,6 +2616,60 @@
     }
     function renderNspdMessage(text) {
       infoEl.innerHTML = '<div class="gis-info-empty">' + esc(text) + '</div>';
+    }
+
+    /* Поиск участка по кадастровому номеру (из панели поиска 🔍) —
+       поисковый API НСПД через прокси nginx /me/gis/nspd/search. Ответ того
+       же вида, что у клика, поэтому карточка и подсветка общие. Слой НСПД
+       при этом включаем: найденный участок осмысленно смотреть на его фоне. */
+    function searchNspdByCadNum(cad) {
+      clearNspdHighlight();
+      var seq = nspdInfoSeq;
+      renderNspdMessage('Поиск участка ' + cad + ' в НСПД…');
+      fetch('/me/gis/nspd/search?query=' + encodeURIComponent(cad),
+            { credentials: 'same-origin' }).then(function (resp) {
+        return resp.json().then(
+          function (j) { return { status: resp.status, body: j }; },
+          function () { return { status: resp.status, body: null }; });
+      }).then(function (r) {
+        if (seq !== nspdInfoSeq) return;
+        var all = (r.body && r.body.data && r.body.data.features) || [];
+        /* Поиск НСПД сквозной (участки, здания, сооружения) — берём только
+           участок с точно таким номером. */
+        var feats = all.filter(function (f) {
+          var o = (f.properties || {}).options || {};
+          return o.cad_num === cad;
+        });
+        if (r.status === 401) {
+          renderNspdMessage('Сессия истекла — войдите заново.');
+        } else if (r.status === 403) {
+          renderNspdMessage('НСПД отклонил запрос поиска (HTTP 403).');
+        } else if (r.status !== 200 && r.status !== 404) {
+          renderNspdMessage('НСПД не ответил (HTTP ' + r.status + '). Попробуйте ещё раз.');
+        } else if (!feats.length) {
+          renderNspdMessage('Участок ' + cad + ' в НСПД не найден.');
+        } else {
+          var geom = feats[0].geometry;
+          renderNspdCard(feats.slice(0, 1));
+          if (!geom || !geom.coordinates) {
+            toast('У участка ' + cad + ' в НСПД нет координат', true);
+            return;
+          }
+          if (!layerState.nspd_zu.visible) setStaticLayerVisible('nspd_zu', true);
+          showNspdHighlight(geom);
+          var b = [Infinity, Infinity, -Infinity, -Infinity];
+          (function walk(c) {
+            if (typeof c[0] !== 'number') { c.forEach(walk); return; }
+            var ll = mercToLngLat(c);
+            b = [Math.min(b[0], ll[0]), Math.min(b[1], ll[1]),
+                 Math.max(b[2], ll[0]), Math.max(b[3], ll[1])];
+          })(geom.coordinates);
+          map.fitBounds([[b[0], b[1]], [b[2], b[3]]],
+                        { padding: 80, maxZoom: 16, duration: 600 });
+        }
+      }).catch(function () {
+        if (seq === nspdInfoSeq) renderNspdMessage('Не удалось связаться с НСПД.');
+      });
     }
 
     map.on('click', function (e) {
@@ -5863,9 +5931,9 @@
       });
       /* Подсветка выбранного объекта и snap-indicator — всегда наверху. */
       if (window.__gisUpRaiseHl) window.__gisUpRaiseHl();
-      if (map.getLayer('nspd-zu-hl')) {
-        try { map.moveLayer('nspd-zu-hl'); } catch (_) {}
-      }
+      ['nspd-zu-hl', 'nspd-zu-hl-pt'].forEach(function (lid) {
+        if (map.getLayer(lid)) { try { map.moveLayer(lid); } catch (_) {} }
+      });
       if (map.getLayer('snap-indicator')) {
         try { map.moveLayer('snap-indicator'); } catch (_) {}
       }

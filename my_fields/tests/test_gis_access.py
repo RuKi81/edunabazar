@@ -234,6 +234,8 @@ class GisAccessTestCase(TestCase):
         self.assertIn('/me/gis/nspd/36048/wms', body)
         # Атрибуты участка по клику — WMS GetFeatureInfo через тот же прокси.
         self.assertIn('REQUEST=GetFeatureInfo', body)
+        # Поиск участка по кадастровому номеру — поисковый API НСПД.
+        self.assertIn('/me/gis/nspd/search?query=', body)
 
     # ── admin ──
     def test_admin_full_access(self):
