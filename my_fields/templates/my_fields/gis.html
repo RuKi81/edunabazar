@@ -2634,13 +2634,23 @@
       clearNspdHighlight();
       var seq = nspdInfoSeq;
       renderNspdMessage('Запрос в НСПД…');
-      apiFetch(url).then(function (r) {
+      /* Голый fetch, а не apiFetch: тот добавляет X-Requested-With, а запрос
+         GetFeatureInfo с этим заголовком защита НСПД отклоняет (403). */
+      fetch(url, { credentials: 'same-origin' }).then(function (resp) {
+        return resp.json().then(
+          function (j) { return { ok: resp.ok, status: resp.status, body: j }; },
+          function () { return { ok: false, status: resp.status, body: null }; });
+      }).then(function (r) {
         if (seq !== nspdInfoSeq) return;
         var feats = (r.ok && r.body && r.body.features) || [];
         if (!r.ok) {
-          renderNspdMessage(r.status === 401 || r.status === 403
-            ? 'Нет доступа к слою НСПД — войдите заново.'
-            : 'НСПД не ответил (HTTP ' + r.status + '). Попробуйте ещё раз.');
+          /* 401 даёт только наш гейт (нет сессии). 403 у открытой страницы —
+             отказ защиты самого НСПД, а не нехватка прав на портале. */
+          renderNspdMessage(r.status === 401
+            ? 'Сессия истекла — войдите заново.'
+            : r.status === 403
+              ? 'НСПД отклонил запрос атрибутов (HTTP 403).'
+              : 'НСПД не ответил (HTTP ' + r.status + '). Попробуйте ещё раз.');
         } else if (!feats.length) {
           renderNspdMessage('В этой точке участков НСПД нет.');
         } else {
