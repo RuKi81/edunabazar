@@ -117,6 +117,11 @@ services:
       - ./deploy/certbot/www:/var/www/certbot:ro
       - static_files:/app/staticfiles:ro
       - ./media:/app/media:ro
+      # Кэш тайлов НСПД (proxy_cache_path в deploy/nginx.conf). Именованный
+      # том, а не /tmp контейнера: деплой пересоздаёт nginx при каждом push,
+      # и без тома кэш обнулялся бы — все тайлы заново уходили бы в НСПД,
+      # который за частые запросы банит IP сервера.
+      - nginx_nspd_cache:/var/cache/nginx_nspd
     depends_on:
       - web
 
@@ -133,3 +138,4 @@ volumes:
   modis_data:
   s2_data:
   landsat_data:
+  nginx_nspd_cache:
