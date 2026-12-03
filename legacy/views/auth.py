@@ -143,12 +143,12 @@ def legacy_register_email(request: HttpRequest) -> HttpResponse:
 
         errors = {}
         if not username:
-            errors['username'] = 'Введите username'
+            errors['username'] = 'Введите логин'
         if not email:
             errors['email'] = 'Введите email'
 
         if username and LegacyUser.objects.filter(username=username).exists():
-            errors['username'] = 'Этот username уже занят'
+            errors['username'] = 'Этот логин уже занят'
         if email and LegacyUser.objects.filter(email=email).exists():
             errors['email'] = 'Этот email уже занят'
 

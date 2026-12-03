@@ -22,7 +22,7 @@
 
         <div class="input-field">
           <input id="username" name="username" value="{{ form.username|default:'' }}" />
-          <label for="username" {% if form.username %}class="active"{% endif %}>Username</label>
+          <label for="username" {% if form.username %}class="active"{% endif %}>Логин</label>
           {% if errors.username %}<div class="red-text" style="margin-top:6px;">{{ errors.username }}</div>{% endif %}
         </div>
 

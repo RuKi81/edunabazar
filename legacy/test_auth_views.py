@@ -61,14 +61,14 @@ class RegisterEmailTests(TestCase):
     def test_missing_fields_errors(self):
         resp = Client().post(self.URL, self._valid_post(username='', email=''))
         errors = resp.context['errors']
-        self.assertEqual(errors['username'], 'Введите username')
+        self.assertEqual(errors['username'], 'Введите логин')
         self.assertEqual(errors['email'], 'Введите email')
 
     def test_duplicate_username_and_email_errors(self):
         _make_user('emailnewuser')
         resp = Client().post(self.URL, self._valid_post())
         errors = resp.context['errors']
-        self.assertEqual(errors['username'], 'Этот username уже занят')
+        self.assertEqual(errors['username'], 'Этот логин уже занят')
         self.assertEqual(errors['email'], 'Этот email уже занят')
 
     def test_honeypot_redirects_back(self):
