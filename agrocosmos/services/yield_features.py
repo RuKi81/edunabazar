@@ -61,6 +61,16 @@ MIN_SEASON_OBSERVATIONS = 8
 # (начало + 7 дней): снимки композита идут ещё 8 дней после этой даты.
 MODIS_COMPOSITE_TAIL_DAYS = 8
 
+# Признаки «на дату» считаются на сетке середин композитов MODIS
+# (DOY 72, 88, …). Окна: весна — сигнал озимых, лето — яровых.
+ASOF_GRID_START = 72
+ASOF_GRID_STEP = 16
+ASOF_MIN_POINTS = 3
+ASOF_WINDOWS = {
+    'ndvi_spring': (88, 136),
+    'ndvi_summer': (152, 200),
+}
+
 
 # ── Контейнер результата ─────────────────────────────────────────────
 @dataclass
@@ -326,6 +336,37 @@ def compute_features_from_series(
         eos_doy=pheno['eos_doy'],
         season_mean_ndvi=season_mean,
     )
+
+
+def compute_asof_features(
+    doys: np.ndarray, ndvi: np.ndarray, horizon_doy: int,
+) -> Optional[dict]:
+    """Признаки «на дату»: только по наблюдениям до ``horizon_doy`` включительно.
+
+    Ряд приводится к сетке композитов MODIS линейной интерполяцией, чтобы
+    пропуски и нестандартные даты не меняли смысл признаков; до первого
+    наблюдения (снег) берётся его значение. Состав признаков зависит только
+    от горизонта: летнее окно появляется, когда до него дошёл ряд.
+    ``None`` — наблюдений мало или ряд не доходит до горизонта.
+    """
+    keep = doys <= horizon_doy
+    doys, ndvi = doys[keep], ndvi[keep]
+    grid = np.arange(ASOF_GRID_START, horizon_doy + 1, ASOF_GRID_STEP)
+    if min(len(grid), len(doys)) < ASOF_MIN_POINTS or doys.max() < grid[-1]:
+        return None
+
+    values = np.interp(grid, doys, ndvi)
+    features = {
+        'ndvi_last': float(values[-1]),
+        'ndvi_max': float(values.max()),
+        'indvi': float(np.trapezoid(values, grid)),
+        'ndvi_slope': float(values[-1] - values[-3]),
+    }
+    for name, (start, end) in ASOF_WINDOWS.items():
+        window = (grid >= start) & (grid <= end)
+        if window.any():
+            features[name] = float(values[window].mean())
+    return features
 
 
 def compute_region_features(

@@ -2,7 +2,8 @@
 
 Проверяется главное свойство бэктеста — честность: тренд строится только
 по годам до прогнозного, признаки — только по композитам, закрытым к дате
-прогноза, а модель и тренд сравниваются на одной и той же выборке.
+прогноза, норма субъекта — только по обучающим годам, а модель и тренд
+сравниваются на одной и той же выборке.
 """
 import io
 from datetime import date, timedelta
@@ -20,11 +21,12 @@ from agrocosmos.models import (
 from agrocosmos.services import yield_backtest
 from agrocosmos.services.yield_backtest import (
     SEASON_END, backtest, causal_trend, cutoff_doy, error_metrics,
-    predict_out_of_sample, run_backtest,
+    predict_out_of_sample, predict_trend_shift, relative_to_group,
+    run_backtest,
 )
 from agrocosmos.services.yield_features import (
-    compute_features_from_series, compute_region_features, load_ndvi_series,
-    truncate_as_of,
+    compute_asof_features, compute_features_from_series,
+    compute_region_features, load_ndvi_series, truncate_as_of,
 )
 
 # Середины 16-дневных композитов MODIS: 8, 24, …, 360.
@@ -36,23 +38,33 @@ def _curve(peak):
     return 0.15 + (peak - 0.15) * np.exp(-((MODIS_DOYS - 190) / 45.0) ** 2)
 
 
-def _synthetic(n_regions=12, seed=0):
-    """Факт = тренд + 4·(пик NDVI − 0.7): модель по NDVI обязана обыграть тренд."""
+def _synthetic(n_regions=12, seed=0, level_spread=0.0, dev=0.15):
+    """Факт = тренд + 4·(отклонение пика NDVI от уровня субъекта).
+
+    ``level_spread`` — разброс собственного уровня зелени субъектов, никак
+    не связанного с урожайностью (у каждого субъекта своя «норма» NDVI).
+    """
     rng = np.random.default_rng(seed)
     facts, series = {}, {}
     for rid in range(1, n_regions + 1):
         base = 2.0 + 0.1 * rid
+        level = 0.7 + rng.uniform(-level_spread, level_spread)
         hist = {y: base + 0.05 * (y - 2010) for y in range(2010, 2020)}
         for y in NDVI_YEARS:
-            peak = rng.uniform(0.55, 0.85)
-            hist[y] = base + 0.05 * (y - 2010) + 4.0 * (peak - 0.7)
-            series[(rid, y)] = (MODIS_DOYS, _curve(peak))
+            deviation = rng.uniform(-dev, dev)
+            hist[y] = base + 0.05 * (y - 2010) + 4.0 * deviation
+            series[(rid, y)] = (MODIS_DOYS, _curve(level + deviation))
         facts[rid] = hist
     return facts, series
 
 
-def _by_cutoff(result):
-    return {c['cutoff']: c for c in result['cutoffs']}
+def _variant(result, cutoff, name='v1'):
+    entry = next(c for c in result['cutoffs'] if c['cutoff'] == cutoff)
+    return next(v for v in entry['variants'] if v['name'] == name)
+
+
+def _rmse(a, b):
+    return float(np.sqrt(np.mean((a - b) ** 2)))
 
 
 class CausalTrendTests(SimpleTestCase):
@@ -93,6 +105,56 @@ class CutoffTests(SimpleTestCase):
         self.assertEqual(kept.tolist(), [136])
 
 
+class AsofFeaturesTests(SimpleTestCase):
+
+    def setUp(self):
+        self.curve = _curve(0.8)
+
+    def test_ignores_data_after_horizon(self):
+        base = compute_asof_features(MODIS_DOYS, self.curve, 144)
+        changed = self.curve.copy()
+        changed[MODIS_DOYS > 144] = 0.0
+        self.assertEqual(compute_asof_features(MODIS_DOYS, changed, 144), base)
+
+    def test_feature_set_depends_on_horizon(self):
+        june = compute_asof_features(MODIS_DOYS, self.curve, 144)
+        self.assertEqual(
+            sorted(june),
+            ['indvi', 'ndvi_last', 'ndvi_max', 'ndvi_slope', 'ndvi_spring'],
+        )
+        august = compute_asof_features(MODIS_DOYS, self.curve, 205)
+        self.assertIn('ndvi_summer', august)
+        at = dict(zip(MODIS_DOYS.tolist(), self.curve.tolist()))
+        self.assertAlmostEqual(august['ndvi_last'], at[200])
+        self.assertAlmostEqual(august['ndvi_max'], at[184])
+        self.assertAlmostEqual(august['ndvi_slope'], at[200] - at[168])
+        self.assertAlmostEqual(august['ndvi_spring'], np.mean([at[d] for d in (88, 104, 120, 136)]))
+        self.assertAlmostEqual(august['ndvi_summer'], np.mean([at[d] for d in (152, 168, 184, 200)]))
+
+    def test_missing_composite_is_interpolated(self):
+        full = compute_asof_features(MODIS_DOYS, self.curve, 144)
+        keep = MODIS_DOYS != 120
+        gappy = compute_asof_features(MODIS_DOYS[keep], self.curve[keep], 144)
+        self.assertEqual(gappy['ndvi_last'], full['ndvi_last'])
+        self.assertAlmostEqual(gappy['ndvi_spring'], full['ndvi_spring'], delta=0.02)
+
+    def test_series_must_reach_horizon(self):
+        keep = MODIS_DOYS < 136
+        self.assertIsNone(compute_asof_features(MODIS_DOYS[keep], self.curve[keep], 144))
+
+    def test_late_start_is_filled_with_first_value(self):
+        keep = MODIS_DOYS >= 104
+        late = compute_asof_features(MODIS_DOYS[keep], self.curve[keep], 205)
+        self.assertIsNotNone(late)
+        self.assertAlmostEqual(
+            late['ndvi_last'],
+            compute_asof_features(MODIS_DOYS, self.curve, 205)['ndvi_last'],
+        )
+
+    def test_too_early_horizon(self):
+        self.assertIsNone(compute_asof_features(MODIS_DOYS, self.curve, 90))
+
+
 class ErrorMetricsTests(SimpleTestCase):
 
     def test_values(self):
@@ -109,6 +171,7 @@ class PredictOutOfSampleTests(SimpleTestCase):
     def setUp(self):
         rng = np.random.default_rng(1)
         self.years = np.repeat(np.arange(2020, 2024), 15)
+        self.regions = np.tile(np.arange(15), 4)
         self.X = rng.normal(size=(60, 2))
         self.y = 0.5 * self.X[:, 0] - 0.2 * self.X[:, 1]
 
@@ -130,6 +193,45 @@ class PredictOutOfSampleTests(SimpleTestCase):
         past = self.years < 2023
         np.testing.assert_allclose(changed[past], base[past], equal_nan=True)
 
+    def test_unknown_scheme(self):
+        with self.assertRaises(ValueError):
+            predict_out_of_sample(self.X, self.y, self.years, 'random')
+
+    def test_relative_to_group(self):
+        X = np.array([[1.0], [3.0], [5.0], [10.0], [20.0]])
+        groups = np.array([1, 1, 1, 2, 2])
+        train = np.array([True, True, False, True, False])
+        out = relative_to_group(X, groups, train)
+        # Группа 1: норма проверочной строки — среднее (1, 3); обучающие
+        # строки сравниваются друг с другом. В группе 2 одна обучающая
+        # строка — сравнить её не с чем.
+        np.testing.assert_allclose(out[:, 0], [-2.0, 2.0, 3.0, np.nan, 10.0], equal_nan=True)
+
+    def test_groups_remove_region_level(self):
+        rng = np.random.default_rng(2)
+        level = rng.normal(scale=5.0, size=15)[self.regions]
+        signal = rng.normal(size=60)
+        X = (level + signal)[:, None]
+        pooled = predict_out_of_sample(X, signal, self.years)
+        relative = predict_out_of_sample(X, signal, self.years, groups=self.regions)
+        self.assertFalse(np.isnan(relative).any())
+        self.assertLess(_rmse(relative, signal), 0.8 * _rmse(pooled, signal))
+
+    def test_groups_without_norm_are_not_predicted(self):
+        regions = self.regions.copy()
+        regions[0] = 99   # субъект с единственным годом
+        pred = predict_out_of_sample(self.X, self.y, self.years, groups=regions)
+        self.assertTrue(np.isnan(pred[0]))
+        self.assertFalse(np.isnan(pred[1:]).any())
+
+    def test_trend_shift_is_mean_anomaly_of_training_years(self):
+        y = np.repeat([1.0, 2.0, 3.0, 6.0], 15)
+        loyo = predict_trend_shift(y, self.years)
+        self.assertAlmostEqual(loyo[self.years == 2020][0], (2.0 + 3.0 + 6.0) / 3)
+        forward = predict_trend_shift(y, self.years, 'walk-forward')
+        self.assertTrue(np.isnan(forward[self.years == 2020]).all())
+        self.assertAlmostEqual(forward[self.years == 2023][0], 2.0)
+
 
 class BacktestTests(SimpleTestCase):
 
@@ -138,12 +240,15 @@ class BacktestTests(SimpleTestCase):
         super().setUpClass()
         cls.facts, cls.series = _synthetic()
         cls.result = backtest(cls.facts, cls.series)
-        cls.by_cutoff = _by_cutoff(cls.result)
 
     def test_default_cutoffs_plus_season_end(self):
         self.assertEqual(
             [c['cutoff'] for c in self.result['cutoffs']],
             ['06-01', '07-01', '08-01', SEASON_END],
+        )
+        self.assertEqual(
+            [v['name'] for v in self.result['cutoffs'][0]['variants']],
+            ['v1', 'v1_rel', 'asof'],
         )
 
     def test_trend_reference_covers_all_years_with_history(self):
@@ -153,35 +258,49 @@ class BacktestTests(SimpleTestCase):
         self.assertEqual(trend_all['years'], [2015, 2023])
 
     def test_model_beats_trend_at_season_end(self):
-        full = self.by_cutoff[SEASON_END]
-        self.assertEqual(full['n_pairs'], 48)
+        self.assertEqual(self.result['cutoffs'][-1]['n_pairs'], 48)
+        full = _variant(self.result, SEASON_END)
         self.assertEqual(full['n_features'], 48)
         self.assertLess(full['model']['rmse'], full['trend']['rmse'])
         self.assertGreater(full['skill_pct'], 30.0)
 
-    def test_model_and_trend_share_sample(self):
+    def test_forecasts_share_sample(self):
         for c in self.result['cutoffs']:
-            if c['model'] is not None:
-                self.assertEqual(c['model']['n'], c['trend']['n'])
+            for v in c['variants']:
+                if v['model'] is not None:
+                    self.assertEqual(v['model']['n'], v['trend']['n'])
+                    self.assertEqual(v['model']['n'], v['no_ndvi']['n'])
 
-    def test_early_cutoffs_have_no_features_on_16_day_series(self):
+    def test_v1_has_no_features_at_early_cutoffs_on_16_day_series(self):
         # К 1 июня и 1 июля в сезоне меньше 8 закрытых композитов.
         for cutoff in ('06-01', '07-01'):
-            c = self.by_cutoff[cutoff]
-            self.assertEqual(c['n_features'], 0)
-            self.assertIsNone(c['model'])
-            self.assertIsNone(c['skill_pct'])
-        self.assertEqual(self.by_cutoff['08-01']['n_features'], 48)
+            v = _variant(self.result, cutoff)
+            self.assertEqual(v['n_features'], 0)
+            self.assertIsNone(v['model'])
+            self.assertIsNone(v['skill_pct'])
+        self.assertEqual(_variant(self.result, '08-01')['n_features'], 48)
+
+    def test_asof_features_work_at_every_cutoff(self):
+        june = _variant(self.result, '06-01', 'asof')
+        self.assertEqual(june['n_features'], 48)
+        self.assertNotIn('ndvi_summer', june['feature_names'])
+        self.assertIn('ndvi_summer', _variant(self.result, '07-01', 'asof')['feature_names'])
+        for c in self.result['cutoffs']:
+            v = _variant(self.result, c['cutoff'], 'asof')
+            self.assertEqual(v['model']['n'], 48)
+            self.assertGreater(v['skill_pct'], 10.0)
 
     def test_per_year_breakdown(self):
-        per_year = self.by_cutoff[SEASON_END]['per_year']
+        per_year = _variant(self.result, SEASON_END)['per_year']
         self.assertEqual(sorted(per_year), list(NDVI_YEARS))
         self.assertEqual(per_year[2021]['n'], 12)
+        self.assertIn('rmse_no_ndvi', per_year[2021])
 
     def test_walk_forward_skips_first_ndvi_year(self):
         result = backtest(self.facts, self.series, scheme='walk-forward')
-        per_year = _by_cutoff(result)[SEASON_END]['per_year']
-        self.assertEqual(sorted(per_year), [2021, 2022, 2023])
+        self.assertEqual(sorted(_variant(result, SEASON_END)['per_year']), [2021, 2022, 2023])
+        # Норме субъекта нужен хотя бы один прошлый год, обучению — два.
+        self.assertEqual(sorted(_variant(result, SEASON_END, 'asof')['per_year']), [2022, 2023])
 
     def test_features_never_see_data_after_cutoff(self):
         seen = []
@@ -204,11 +323,20 @@ class BacktestTests(SimpleTestCase):
             hist[2023] += 5.0
         result = backtest(facts, self.series, scheme='walk-forward')
         base = backtest(self.facts, self.series, scheme='walk-forward')
-        for year in (2021, 2022):
-            self.assertAlmostEqual(
-                _by_cutoff(result)[SEASON_END]['per_year'][year]['rmse_model'],
-                _by_cutoff(base)[SEASON_END]['per_year'][year]['rmse_model'],
-            )
+        for name, years in (('v1', (2021, 2022)), ('asof', (2022,))):
+            for year in years:
+                self.assertAlmostEqual(
+                    _variant(result, SEASON_END, name)['per_year'][year]['rmse_model'],
+                    _variant(base, SEASON_END, name)['per_year'][year]['rmse_model'],
+                )
+
+    def test_region_norm_matters_when_regions_differ_in_greenness(self):
+        facts, series = _synthetic(n_regions=30, level_spread=0.2, dev=0.05)
+        result = backtest(facts, series)
+        absolute = _variant(result, SEASON_END, 'v1')
+        relative = _variant(result, SEASON_END, 'v1_rel')
+        self.assertGreater(relative['skill_pct'], 10.0)
+        self.assertGreater(relative['skill_pct'], absolute['skill_pct'] + 10.0)
 
 
 def _mpoly():
@@ -288,6 +416,8 @@ class BacktestCommandTests(TestCase):
             ]
             for y in NDVI_YEARS:
                 rows += _series_rows(district, y, series[(rid, y)][1])
+        # Год с NDVI, но без факта урожайности: в бэктест не попадает.
+        rows += _series_rows(district, 2024, _curve(0.7))
         cls.foreign = Region.objects.create(name='Акмолинская', code='kz1', country='KZ', geom=_mpoly())
         stats += [
             CropYieldStat(region=cls.foreign, year=y, crop=YieldCrop.GRAINS_TOTAL,
@@ -306,12 +436,16 @@ class BacktestCommandTests(TestCase):
         result = run_backtest(YieldCrop.GRAINS_TOTAL)
         self.assertEqual(result['n_regions'], 12)
         self.assertEqual(result['ndvi_years'], [2020, 2023])
-        self.assertGreater(_by_cutoff(result)[SEASON_END]['skill_pct'], 30.0)
+        self.assertEqual(result['ndvi_all_years'], [2020, 2024])
+        self.assertGreater(_variant(result, SEASON_END)['skill_pct'], 30.0)
 
     def test_command_prints_table_and_writes_nothing(self):
         out = self._run()
         self.assertIn('grains_total', out)
-        for label in ('01.06', '01.07', '01.08', 'конец сезона'):
+        self.assertIn('NDVI MODIS: 2020–2024, из них с фактом урожайности: 2020–2023', out)
+        for label in ('Прогноз на 01.06', 'Прогноз на 01.07', 'Прогноз на 01.08',
+                      'Прогноз на конец сезона', 'v1, как на проде',
+                      'v1, от нормы субъекта', 'на дату, от нормы субъекта'):
             self.assertIn(label, out)
         self.assertIn('признаки не считаются', out)
         self.assertFalse(YieldFeatures.objects.exists())
@@ -320,9 +454,9 @@ class BacktestCommandTests(TestCase):
 
     def test_command_options(self):
         out = self._run('--cutoffs', '08-15', '--scheme', 'walk-forward', '--per-year')
-        self.assertIn('15.08', out)
+        self.assertIn('Прогноз на 15.08', out)
         self.assertNotIn('01.06', out)
-        self.assertIn('2021', out)
+        self.assertIn('2022: n=12', out)
 
     def test_no_data(self):
         out = self._run('--crop', 'soy')

@@ -8,27 +8,32 @@
 
 1. Тренд субъекта на год Y строится только по фактам лет до Y.
 2. Признаки считаются по композитам, целиком снятым к дате прогноза.
-3. Модель проверяется на годе, которого не видела при обучении, а сила
-   регуляризации подбирается внутри обучающей выборки.
+3. Модель проверяется на годе, которого не видела при обучении; сила
+   регуляризации и норма субъекта считаются внутри обучающей выборки.
 
-Модель и тренд сравниваются на одной и той же выборке пар субъект × год.
+Сравниваются наборы признаков (``VARIANTS``). Для каждого на одной и той
+же выборке пар субъект × год считаются три прогноза: по тренду, по тренду
+с поправкой на среднюю аномалию обучающих лет (без NDVI) и модельный.
 В БД бэктест ничего не пишет.
 """
 from __future__ import annotations
 
 import datetime as _dt
-from typing import Iterable, Optional
+from dataclasses import dataclass
+from typing import Callable, Iterable, Optional
 
 import numpy as np
+from django.db.models import Max, Min
 
-from agrocosmos.models import CropYieldStat
+from agrocosmos.models import CropYieldStat, DistrictNdviSeries
 from agrocosmos.services.countries import DEFAULT_COUNTRY
 from agrocosmos.services.yield_features import (
+    MODIS_COMPOSITE_TAIL_DAYS, SEASON_DOY_END, compute_asof_features,
     compute_features_from_series, load_ndvi_series, truncate_as_of,
 )
 from agrocosmos.services.yield_model import (
-    FEATURE_NAMES, MIN_BASELINE_YEARS, apply_scaler, fit_ridge, fit_scaler,
-    predict_anomaly, search_best_alpha,
+    MIN_BASELINE_YEARS, apply_scaler, fit_ridge, fit_scaler, predict_anomaly,
+    search_best_alpha,
 )
 
 # Даты прогноза в формате «ММ-ДД».
@@ -42,6 +47,40 @@ SCHEMES = ('loyo', 'walk-forward')
 TREND_WINDOW = 10
 DEFAULT_ALPHA = 1.0
 MIN_TRAIN_SAMPLES = 10
+
+
+def _v1_features(doys, ndvi, doy) -> Optional[dict]:
+    if doy is not None:
+        doys, ndvi = truncate_as_of(doys, ndvi, doy)
+    vector = compute_features_from_series(doys, ndvi)
+    return vector.as_dict() if vector else None
+
+
+def _asof_features(doys, ndvi, doy) -> Optional[dict]:
+    horizon = SEASON_DOY_END if doy is None else doy - MODIS_COMPOSITE_TAIL_DAYS
+    return compute_asof_features(doys, ndvi, horizon)
+
+
+@dataclass(frozen=True)
+class Variant:
+    """Набор признаков в бэктесте.
+
+    ``extract(doys, ndvi, cutoff_doy)`` → словарь признаков или ``None``.
+    ``by_region`` — признаки берутся как отклонение от нормы субъекта, а не
+    в абсолютных значениях: цель модели — отклонение урожайности от тренда
+    этого же субъекта.
+    """
+    name: str
+    label: str
+    extract: Callable[[np.ndarray, np.ndarray, Optional[int]], Optional[dict]]
+    by_region: bool
+
+
+VARIANTS = (
+    Variant('v1', 'v1, как на проде', _v1_features, by_region=False),
+    Variant('v1_rel', 'v1, от нормы субъекта', _v1_features, by_region=True),
+    Variant('asof', 'на дату, от нормы субъекта', _asof_features, by_region=True),
+)
 
 
 def causal_trend(
@@ -69,6 +108,12 @@ def cutoff_doy(year: int, cutoff: str) -> Optional[int]:
     return _dt.date(year, month, day).timetuple().tm_yday
 
 
+def _train_mask(years: np.ndarray, test_year: int, scheme: str) -> np.ndarray:
+    if scheme not in SCHEMES:
+        raise ValueError(f'unknown scheme: {scheme}')
+    return (years < test_year) if scheme == 'walk-forward' else (years != test_year)
+
+
 def _select_alpha(X: np.ndarray, y: np.ndarray, years: np.ndarray) -> float:
     """Подбор α по LOYO внутри обучающей выборки (без проверочного года)."""
     counts = np.unique(years, return_counts=True)[1]
@@ -77,27 +122,62 @@ def _select_alpha(X: np.ndarray, y: np.ndarray, years: np.ndarray) -> float:
     return search_best_alpha(X, y, years)[0]
 
 
+def relative_to_group(X: np.ndarray, groups: np.ndarray, train: np.ndarray) -> np.ndarray:
+    """Признаки как отклонение от нормы своей группы (субъекта).
+
+    Норма — среднее по обучающим строкам группы; для самой обучающей строки
+    она считается без неё, иначе отклонения в обучении были бы систематически
+    меньше, чем на проверке. Строки, для которых нормы нет, — ``NaN``.
+    """
+    out = np.full(X.shape, np.nan)
+    for group in np.unique(groups[train]):
+        members = groups == group
+        base = members & train
+        n = int(base.sum())
+        total = X[base].sum(axis=0)
+        out[members & ~train] = X[members & ~train] - total / n
+        if n > 1:
+            out[base] = (n * X[base] - total) / (n - 1)
+    return out
+
+
 def predict_out_of_sample(
     X: np.ndarray, y: np.ndarray, years: np.ndarray,
     scheme: str = 'loyo', alpha: Optional[float] = None,
+    groups: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Прогноз аномалии для каждого года моделью, которая его не видела.
 
-    ``NaN`` там, где обучающих точек меньше ``MIN_TRAIN_SAMPLES``.
+    С ``groups`` признаки берутся как отклонение от нормы группы
+    (см. ``relative_to_group``). ``NaN`` там, где прогноз не построен:
+    мало обучающих точек или у группы нет нормы.
     """
-    if scheme not in SCHEMES:
-        raise ValueError(f'unknown scheme: {scheme}')
     pred = np.full(len(y), np.nan)
     for test_year in sorted(set(years.tolist())):
         test = years == test_year
-        train = (years < test_year) if scheme == 'walk-forward' else ~test
-        if train.sum() < MIN_TRAIN_SAMPLES:
+        train = _train_mask(years, test_year, scheme)
+        X_fold = X
+        if groups is not None:
+            X_fold = relative_to_group(X, groups, train)
+            usable = ~np.isnan(X_fold).any(axis=1)
+            train, test = train & usable, test & usable
+        if train.sum() < MIN_TRAIN_SAMPLES or not test.any():
             continue
-        X_tr, y_tr = X[train], y[train]
+        X_tr, y_tr = X_fold[train], y[train]
         a = alpha if alpha is not None else _select_alpha(X_tr, y_tr, years[train])
         mean, std = fit_scaler(X_tr)
         beta, intercept = fit_ridge(apply_scaler(X_tr, mean, std), y_tr, alpha=a)
-        pred[test] = predict_anomaly(X[test], mean, std, beta, intercept)
+        pred[test] = predict_anomaly(X_fold[test], mean, std, beta, intercept)
+    return pred
+
+
+def predict_trend_shift(y: np.ndarray, years: np.ndarray, scheme: str = 'loyo') -> np.ndarray:
+    """Прогноз аномалии без NDVI: средняя аномалия обучающих лет."""
+    pred = np.full(len(y), np.nan)
+    for test_year in sorted(set(years.tolist())):
+        train = _train_mask(years, test_year, scheme)
+        if train.sum() >= MIN_TRAIN_SAMPLES:
+            pred[years == test_year] = y[train].mean()
     return pred
 
 
@@ -120,49 +200,72 @@ def _skill_pct(rmse_model: float, rmse_trend: float) -> Optional[float]:
     return (1.0 - rmse_model / rmse_trend) * 100.0 if rmse_trend > 0 else None
 
 
-def _backtest_cutoff(cutoff, pairs, series, scheme, alpha) -> dict:
-    """Точность модели и тренда на одну дату прогноза."""
-    rows, X = [], []
+def _extract_features(extract, cutoff, pairs, series) -> list[tuple]:
+    """``[(region_id, year, actual, trend, features)]`` для пар с признаками."""
+    rows = []
     for region_id, year, actual, trend in pairs:
         doys, ndvi = series[(region_id, year)]
-        doy = cutoff_doy(year, cutoff)
-        if doy is not None:
-            doys, ndvi = truncate_as_of(doys, ndvi, doy)
-        vector = compute_features_from_series(doys, ndvi)
-        if vector is None:
-            continue
-        features = vector.as_dict()
-        X.append([float(features[name]) for name in FEATURE_NAMES])
-        rows.append((year, actual, trend))
+        features = extract(doys, ndvi, cutoff_doy(year, cutoff))
+        if features is not None:
+            rows.append((region_id, year, actual, trend, features))
+    return rows
 
+
+def _evaluate_variant(variant, rows, scheme, alpha) -> dict:
+    """Точность модели, тренда и тренда с поправкой на одной выборке."""
     out = {
-        'cutoff': cutoff, 'n_pairs': len(pairs), 'n_features': len(rows),
-        'model': None, 'trend': None, 'skill_pct': None, 'per_year': {},
+        'name': variant.name, 'label': variant.label, 'n_features': len(rows),
+        'feature_names': [], 'model': None, 'trend': None, 'no_ndvi': None,
+        'skill_pct': None, 'per_year': {},
     }
     if not rows:
         return out
 
-    years, actual, trend = (np.array(column) for column in zip(*rows))
-    pred = predict_out_of_sample(np.array(X), actual - trend, years, scheme, alpha)
+    # Состав признаков «на дату» зависит от горизонта, а тот в високосный
+    # год сдвигается на день: берём признаки, общие для всех строк.
+    names = [n for n in rows[0][4] if all(n in r[4] for r in rows)]
+    out['feature_names'] = names
+    regions, years, actual, trend = (np.array(column) for column in list(zip(*rows))[:4])
+    X = np.array([[float(r[4][n]) for n in names] for r in rows])
+    anomaly = actual - trend
+
+    pred = predict_out_of_sample(
+        X, anomaly, years, scheme, alpha,
+        groups=regions if variant.by_region else None,
+    )
     ok = ~np.isnan(pred)
     if not ok.any():
         return out
 
-    forecast = trend + pred
-    out['model'] = error_metrics(forecast[ok], actual[ok])
-    out['trend'] = error_metrics(trend[ok], actual[ok])
+    forecasts = {
+        'model': trend + pred,
+        'trend': trend,
+        'no_ndvi': trend + predict_trend_shift(anomaly, years, scheme),
+    }
+    for key, forecast in forecasts.items():
+        out[key] = error_metrics(forecast[ok], actual[ok])
     out['skill_pct'] = _skill_pct(out['model']['rmse'], out['trend']['rmse'])
     for year in sorted(set(years[ok].tolist())):
         mask = ok & (years == year)
-        rmse_model = error_metrics(forecast[mask], actual[mask])['rmse']
-        rmse_trend = error_metrics(trend[mask], actual[mask])['rmse']
+        rmse = {key: error_metrics(f[mask], actual[mask])['rmse'] for key, f in forecasts.items()}
         out['per_year'][int(year)] = {
             'n': int(mask.sum()),
-            'rmse_model': rmse_model,
-            'rmse_trend': rmse_trend,
-            'skill_pct': _skill_pct(rmse_model, rmse_trend),
+            'rmse_model': rmse['model'],
+            'rmse_trend': rmse['trend'],
+            'rmse_no_ndvi': rmse['no_ndvi'],
+            'skill_pct': _skill_pct(rmse['model'], rmse['trend']),
         }
     return out
+
+
+def _backtest_cutoff(cutoff, pairs, series, scheme, alpha, variants) -> dict:
+    extracted: dict[Callable, list[tuple]] = {}
+    results = []
+    for variant in variants:
+        if variant.extract not in extracted:
+            extracted[variant.extract] = _extract_features(variant.extract, cutoff, pairs, series)
+        results.append(_evaluate_variant(variant, extracted[variant.extract], scheme, alpha))
+    return {'cutoff': cutoff, 'n_pairs': len(pairs), 'variants': results}
 
 
 def backtest(
@@ -174,6 +277,7 @@ def backtest(
     min_trend_years: int = MIN_BASELINE_YEARS,
     alpha: Optional[float] = None,
     include_season_end: bool = True,
+    variants: Iterable[Variant] = VARIANTS,
 ) -> dict:
     """Бэктест на готовых данных.
 
@@ -181,7 +285,8 @@ def backtest(
     ``series`` — {(region_id, year): (doys, ndvi)}, см. ``load_ndvi_series``.
 
     В результате ``trend_all`` — точность тренда на всех парах субъект × год
-    с достаточной историей, ``cutoffs`` — по записи на дату прогноза.
+    с достаточной историей, ``cutoffs`` — по записи на дату прогноза со
+    списком ``variants`` (по одному на набор признаков).
     """
     if scheme not in SCHEMES:
         raise ValueError(f'unknown scheme: {scheme}')
@@ -202,12 +307,13 @@ def backtest(
 
     pairs = [s for s in samples if (s[0], s[1]) in series]
     labels = [*cutoffs, SEASON_END] if include_season_end else list(cutoffs)
+    variants = tuple(variants)
     return {
         'scheme': scheme,
         'trend_window': trend_window,
         'trend_all': trend_all,
         'cutoffs': [
-            _backtest_cutoff(cutoff, pairs, series, scheme, alpha)
+            _backtest_cutoff(cutoff, pairs, series, scheme, alpha, variants)
             for cutoff in labels
         ],
     }
@@ -230,11 +336,19 @@ def run_backtest(
     crop: str, crop_type: str = 'arable', country: str = DEFAULT_COUNTRY,
     **options,
 ) -> dict:
-    """Бэктест по данным БД: факты ``CropYieldStat`` + ряды NDVI MODIS."""
+    """Бэктест по данным БД: факты ``CropYieldStat`` + ряды NDVI MODIS.
+
+    ``ndvi_years`` — годы, где есть и ряд, и факт (только они участвуют);
+    ``ndvi_all_years`` — все годы с рядом NDVI у этих субъектов.
+    """
     facts = load_facts(crop, country)
     fact_years = sorted({year for history in facts.values() for year in history})
     series = load_ndvi_series(facts, fact_years, crop_type=crop_type)
     ndvi_years = sorted({year for _, year in series})
+    span = DistrictNdviSeries.objects.filter(
+        district__region_id__in=list(facts), crop_type=crop_type,
+        source=DistrictNdviSeries.Source.MODIS,
+    ).aggregate(first=Min('acquired_date'), last=Max('acquired_date'))
 
     result = backtest(facts, series, **options)
     result.update(
@@ -242,5 +356,6 @@ def run_backtest(
         n_regions=len(facts),
         fact_years=[fact_years[0], fact_years[-1]] if fact_years else None,
         ndvi_years=[ndvi_years[0], ndvi_years[-1]] if ndvi_years else None,
+        ndvi_all_years=[span['first'].year, span['last'].year] if span['first'] else None,
     )
     return result

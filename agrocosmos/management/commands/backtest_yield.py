@@ -51,6 +51,13 @@ def _signed_pct(value) -> str:
     return '—' if value is None else f'{value:+.1f} %'
 
 
+def _span(years) -> str:
+    return f'{years[0]}–{years[1]}' if years else 'нет'
+
+
+LABEL_WIDTH = 28
+
+
 class Command(BaseCommand):
     help = 'Бэктест прогноза урожайности по датам прогноза против прогноза «по тренду»'
 
@@ -109,10 +116,13 @@ class Command(BaseCommand):
     def _print_inputs(self, result):
         fact_years = result['fact_years']
         ndvi_years = result['ndvi_years']
-        ndvi = f'{ndvi_years[0]}–{ndvi_years[1]}' if ndvi_years else 'нет'
+        ndvi_all = result['ndvi_all_years']
         self.stdout.write(
             f'  Субъектов с фактом: {result["n_regions"]}, '
-            f'годы факта {fact_years[0]}–{fact_years[1]}, годы NDVI MODIS: {ndvi}'
+            f'годы факта {fact_years[0]}–{fact_years[1]}'
+        )
+        self.stdout.write(
+            f'  NDVI MODIS: {_span(ndvi_all)}, из них с фактом урожайности: {_span(ndvi_years)}'
         )
         self.stdout.write(
             f'  Схема проверки: {result["scheme"]}; тренд — линейный '
@@ -136,40 +146,49 @@ class Command(BaseCommand):
         )
 
     @staticmethod
-    def _no_model_reason(c):
-        if not c['n_pairs']:
-            return 'нет пар субъект × год, где есть и ряд NDVI, и тренд'
-        if not c['n_features']:
-            return f'признаки не считаются ни для одной из {c["n_pairs"]} пар субъект × год'
-        return (
-            f'мало данных для обучения (признаки есть у {c["n_features"]} '
-            f'из {c["n_pairs"]} пар субъект × год)'
-        )
+    def _no_model_reason(variant, n_pairs):
+        if not variant['n_features']:
+            return f'признаки не считаются ни для одной из {n_pairs} пар'
+        return f'мало данных для обучения (признаки есть у {variant["n_features"]} из {n_pairs} пар)'
 
     def _print_cutoffs(self, cutoffs, *, per_year):
-        self.stdout.write('')
-        self.stdout.write(
-            f'  {"Дата прогноза":<14}{"n":>5}  {"RMSE модель":>11}  {"RMSE тренд":>10}  '
-            f'{"MAPE модель":>11}  {"MAPE тренд":>10}  {"Выигрыш":>9}'
-        )
         for c in cutoffs:
-            label = _label(c['cutoff'])
-            if c['model'] is None:
-                self.stdout.write(f'  {label:<14}{"—":>5}  {self._no_model_reason(c)}')
+            self.stdout.write('')
+            self.stdout.write(self.style.MIGRATE_LABEL(
+                f'  Прогноз на {_label(c["cutoff"])} — пар субъект × год с NDVI и трендом: {c["n_pairs"]}'
+            ))
+            if not c['n_pairs']:
                 continue
-            model, trend = c['model'], c['trend']
             self.stdout.write(
-                f'  {label:<14}{model["n"]:>5}  {model["rmse"]:>11.3f}  {trend["rmse"]:>10.3f}  '
-                f'{model["mape"]:>9.1f} %  {trend["mape"]:>8.1f} %  {_signed_pct(c["skill_pct"]):>9}'
+                f'    {"Признаки":<{LABEL_WIDTH}}{"n":>5}  {"модель":>7}  {"тренд":>7}  {"без NDVI":>8}  '
+                f'{"MAPE модель":>11}  {"MAPE тренд":>10}  {"Выигрыш":>9}'
             )
-            if per_year:
-                for year, m in c['per_year'].items():
-                    self.stdout.write(
-                        f'      {year}: n={m["n"]:<4} модель {m["rmse_model"]:.3f}  '
-                        f'тренд {m["rmse_trend"]:.3f}  {_signed_pct(m["skill_pct"])}'
-                    )
+            for variant in c['variants']:
+                self._print_variant(variant, c['n_pairs'], per_year=per_year)
         self.stdout.write('')
         self.stdout.write(
-            '  RMSE в т/га. Выигрыш — на сколько процентов RMSE модели ниже RMSE тренда '
-            'на тех же парах субъект × год; минус значит, что тренд точнее.'
+            '  «модель», «тренд», «без NDVI» — RMSE в т/га на одних и тех же парах субъект × год. '
+            '«без NDVI» — тренд плюс средняя аномалия обучающих лет. Выигрыш — на сколько '
+            'процентов RMSE модели ниже RMSE тренда; минус значит, что тренд точнее.'
         )
+
+    def _print_variant(self, variant, n_pairs, *, per_year):
+        label = variant['label']
+        model, trend, no_ndvi = variant['model'], variant['trend'], variant['no_ndvi']
+        if model is None:
+            self.stdout.write(
+                f'    {label:<{LABEL_WIDTH}}{"—":>5}  {self._no_model_reason(variant, n_pairs)}'
+            )
+            return
+        self.stdout.write(
+            f'    {label:<{LABEL_WIDTH}}{model["n"]:>5}  {model["rmse"]:>7.3f}  {trend["rmse"]:>7.3f}  '
+            f'{no_ndvi["rmse"]:>8.3f}  {model["mape"]:>9.1f} %  {trend["mape"]:>8.1f} %  '
+            f'{_signed_pct(variant["skill_pct"]):>9}'
+        )
+        if per_year:
+            for year, m in variant['per_year'].items():
+                self.stdout.write(
+                    f'      {year}: n={m["n"]:<{LABEL_WIDTH - 8}}  {m["rmse_model"]:>7.3f}  '
+                    f'{m["rmse_trend"]:>7.3f}  {m["rmse_no_ndvi"]:>8.3f}  '
+                    f'{"":>11}  {"":>10}  {_signed_pct(m["skill_pct"]):>9}'
+                )
