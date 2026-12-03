@@ -2129,12 +2129,121 @@
        подставляет Referer, кэширует тайлы и пускает только тех, у кого
        есть доступ к этой странице. Источник добавляется лениво, как у
        границ субъектов. Ниже z 11 слой не запрашивается: участки на
-       мелком масштабе нечитаемы, а нагрузка на НСПД — лишняя. */
+       мелком масштабе нечитаемы, а нагрузка на НСПД — лишняя.
+
+       API НСПД неофициальный и за частые обращения банит IP — а это IP
+       нашего сервера, общий для всех пользователей. Поэтому запросы тайлов
+       бережём:
+         • тайл 512 px вместо 256 — вчетверо меньше запросов на экран;
+         • тайлы грузит свой протокол nspdtile://, а не MapLibre напрямую:
+           он ждёт, пока карта остановится (кадры прокрутки и зума не
+           запрашиваются вовсе — MapLibre успевает их отменить), и держит
+           не больше NSPD_MAX_PARALLEL запросов одновременно;
+         • на первый же 403 слой отключается у всех на время блокировки
+           (предохранитель, см. my_fields.services.nspd). */
     var NSPD_ZU_MIN_ZOOM = 11;
-    var NSPD_ZU_TILES = location.origin + '/me/gis/nspd/36048/wms'
+    var NSPD_ZU_WMS = location.origin + '/me/gis/nspd/36048/wms'
       + '?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=36048&STYLES='
       + '&FORMAT=image/png&TRANSPARENT=true&CRS=EPSG:3857'
-      + '&WIDTH=256&HEIGHT=256&BBOX={bbox-epsg-3857}';
+      + '&WIDTH=512&HEIGHT=512&BBOX=';
+    var NSPD_SETTLE_MS = 400;
+    var NSPD_MAX_PARALLEL = 4;
+    var NSPD_BLOCK_DEFAULT_S = 900;
+    var nspdBlockedUntil = 0;
+    var nspdLastMove = 0;
+    var nspdActive = 0;
+    var nspdQueue = [];
+    map.on('move', function () { nspdLastMove = Date.now(); });
+
+    function nspdAbortError() {
+      var err = new Error('aborted');
+      err.name = 'AbortError';
+      return err;
+    }
+    /* Дождаться, пока карта простоит NSPD_SETTLE_MS без движения. */
+    function nspdWaitSettled(signal) {
+      return new Promise(function (resolve, reject) {
+        (function tick() {
+          if (signal.aborted) { reject(nspdAbortError()); return; }
+          if (map.isMoving() || Date.now() - nspdLastMove < NSPD_SETTLE_MS) {
+            setTimeout(tick, 100);
+            return;
+          }
+          resolve();
+        })();
+      });
+    }
+    function nspdAcquire(signal) {
+      return new Promise(function (resolve, reject) {
+        (function attempt() {
+          if (signal.aborted) { reject(nspdAbortError()); return; }
+          if (nspdActive < NSPD_MAX_PARALLEL) { nspdActive++; resolve(); return; }
+          nspdQueue.push(attempt);
+        })();
+      });
+    }
+    function nspdRelease() {
+      nspdActive--;
+      while (nspdQueue.length && nspdActive < NSPD_MAX_PARALLEL) nspdQueue.shift()();
+    }
+
+    function nspdBlockedText() {
+      var t = new Date(nspdBlockedUntil);
+      var hhmm = ('0' + t.getHours()).slice(-2) + ':' + ('0' + t.getMinutes()).slice(-2);
+      return 'НСПД отклонил запрос. Обращения приостановлены до ' + hhmm +
+             ', чтобы не получить блокировку.';
+    }
+    function nspdIsBlocked() { return Date.now() < nspdBlockedUntil; }
+    function nspdSetBlocked(seconds) {
+      nspdBlockedUntil = Date.now() + (seconds || NSPD_BLOCK_DEFAULT_S) * 1000;
+      if (layerState.nspd_zu.visible) setStaticLayerVisible('nspd_zu', false);
+      toast(nspdBlockedText(), true);
+    }
+    /* Тайлы идут мимо Django, поэтому об отказе НСПД сервер узнаёт от карты:
+       он включает общий предохранитель и говорит, сколько тот ещё действует. */
+    var nspdReporting = false;
+    function nspdReportBlock() {
+      if (nspdReporting || nspdIsBlocked()) return;
+      nspdReporting = true;
+      /* Блокируем сразу, не дожидаясь ответа сервера: иначе тайлы из очереди
+         успеют уйти в НСПД и получить ещё несколько отказов. */
+      nspdBlockedUntil = Date.now() + NSPD_BLOCK_DEFAULT_S * 1000;
+      fetch('/me/gis/api/nspd/blocked/', { method: 'POST', credentials: 'same-origin' })
+        .then(function (resp) { return resp.ok ? resp.json() : null; })
+        .then(function (j) { nspdSetBlocked(j && j.retry_after); },
+              function () { nspdSetBlocked(0); })
+        .then(function () { nspdReporting = false; });
+    }
+
+    maplibregl.addProtocol('nspdtile', function (params, abortController) {
+      var signal = abortController.signal;
+      var bbox = params.url.slice('nspdtile://'.length);
+      return nspdWaitSettled(signal).then(function () {
+        /* Пока нужный тайл грузится, MapLibre дозапрашивает его «родителей»
+           (тайлы мельче, до minzoom) как временную заглушку — это лишние
+           обращения к НСПД, и наша пауза их только умножает. Такие тайлы
+           не грузим: ошибка со status 404 для MapLibre «тайла нет» — без
+           сообщения об ошибке, а при отдалении карты он запросит его заново. */
+        var b = bbox.split(',');
+        var tileZoom = Math.round(Math.log(40075016.686 / (b[2] - b[0])) / Math.LN2);
+        if (tileZoom < Math.max(Math.round(map.getZoom()), NSPD_ZU_MIN_ZOOM)) {
+          var skip = new Error('placeholder tile skipped');
+          skip.status = 404;
+          throw skip;
+        }
+        return nspdAcquire(signal);
+      }).then(function () {
+        if (nspdIsBlocked()) { nspdRelease(); throw new Error('НСПД временно недоступен'); }
+        return fetch(NSPD_ZU_WMS + bbox, { credentials: 'same-origin', signal: signal })
+          .then(function (resp) {
+            if (resp.status === 403) nspdReportBlock();
+            if (!resp.ok) throw new Error('слой НСПД: HTTP ' + resp.status);
+            return resp.arrayBuffer();
+          })
+          .then(function (buf) { nspdRelease(); return { data: buf }; },
+                function (err) { nspdRelease(); throw err; });
+      });
+    });
     function ensureNspdZuLayer() {
       if (map.getSource('nspd-zu')) return;
       if (!map.isStyleLoaded()) {
@@ -2142,8 +2251,8 @@
         return;
       }
       map.addSource('nspd-zu', {
-        type: 'raster', tileSize: 256, minzoom: NSPD_ZU_MIN_ZOOM,
-        tiles: [NSPD_ZU_TILES], attribution: '© Росреестр, НСПД',
+        type: 'raster', tileSize: 512, minzoom: NSPD_ZU_MIN_ZOOM,
+        tiles: ['nspdtile://{bbox-epsg-3857}'], attribution: '© Росреестр, НСПД',
       });
       /* Картинку кладём под векторные слои (как загруженные растры). */
       var before = map.getLayer('farmlands-fill') ? 'farmlands-fill' : undefined;
@@ -2160,6 +2269,12 @@
     var uploadedVisibilityHook = null;
 
     function applyLayerVisibility(key) {
+      /* Пока действует предохранитель НСПД, слой включить нельзя. */
+      if (key === 'nspd_zu' && layerState.nspd_zu.visible && nspdIsBlocked()) {
+        layerState.nspd_zu.visible = false;
+        syncStaticVisBtn(key);
+        toast(nspdBlockedText(), true);
+      }
       if (key === 'regions' && layerState.regions.visible) ensureRegionsLayers();
       if (key === 'nspd_zu' && layerState.nspd_zu.visible) ensureNspdZuLayer();
       if (key === 'nspd_zu' && !layerState.nspd_zu.visible) clearNspdHighlight();
@@ -2538,7 +2653,7 @@
 
     /* Клик по слою НСПД: слой — картинка, объектов в нём нет, поэтому
        участок под курсором спрашиваем у НСПД запросом WMS GetFeatureInfo
-       (через тот же прокси nginx). Векторные объекты под курсором имеют
+       (через my_fields.api.nspd_feature_info). Векторные объекты под курсором имеют
        приоритет: у них свои карточки, а НСПД лежит под ними. */
     var NSPD_HL_SRC = 'nspd-zu-hl';
     var nspdInfoSeq = 0;
@@ -2619,33 +2734,52 @@
     }
 
     /* Поиск участка по кадастровому номеру (из панели поиска 🔍) —
-       поисковый API НСПД через прокси nginx /me/gis/nspd/search. Ответ того
-       же вида, что у клика, поэтому карточка и подсветка общие. Слой НСПД
+       поисковый API НСПД через my_fields.api.nspd_search. Ответ того же
+       вида, что у клика, поэтому карточка и подсветка общие. Слой НСПД
        при этом включаем: найденный участок осмысленно смотреть на его фоне. */
+    /* Запрос атрибутов/поиска к нашему API (my_fields.api.nspd_*). Сервер
+       держит общий для всех пользователей лимит частоты обращений к НСПД:
+       на отказ «слишком часто» (429 rate_limited) один раз повторяем после
+       паузы; 429 nspd_blocked — сработал предохранитель, слой отключаем.
+       Голый fetch, а не apiFetch — ответ разбираем сами. */
+    function nspdInfoRequest(url, retried) {
+      return fetch(url, { credentials: 'same-origin' }).then(function (resp) {
+        return resp.json().then(
+          function (j) { return { status: resp.status, body: j || {} }; },
+          function () { return { status: resp.status, body: {} }; });
+      }).then(function (r) {
+        if (r.status !== 429) return r;
+        if (r.body.error === 'nspd_blocked') { nspdSetBlocked(r.body.retry_after); return r; }
+        if (retried) return r;
+        return new Promise(function (resolve) {
+          setTimeout(resolve, (r.body.retry_after || 2) * 1000 + 200);
+        }).then(function () { return nspdInfoRequest(url, true); });
+      });
+    }
+    /* Текст ошибки для карточки или null, если ответ успешный. */
+    function nspdInfoError(r) {
+      if (r.status === 200) return null;
+      if (r.status === 401) return 'Сессия истекла — войдите заново.';
+      if (r.status === 403) return 'Нет доступа к данным НСПД.';
+      if (r.status === 429) {
+        return r.body.error === 'nspd_blocked'
+          ? nspdBlockedText()
+          : 'Слишком много запросов к НСПД. Повторите через несколько секунд.';
+      }
+      return 'НСПД не ответил (HTTP ' + r.status + '). Попробуйте ещё раз.';
+    }
+
     function searchNspdByCadNum(cad) {
       clearNspdHighlight();
+      if (nspdIsBlocked()) { renderNspdMessage(nspdBlockedText()); return; }
       var seq = nspdInfoSeq;
       renderNspdMessage('Поиск участка ' + cad + ' в НСПД…');
-      fetch('/me/gis/nspd/search?query=' + encodeURIComponent(cad),
-            { credentials: 'same-origin' }).then(function (resp) {
-        return resp.json().then(
-          function (j) { return { status: resp.status, body: j }; },
-          function () { return { status: resp.status, body: null }; });
-      }).then(function (r) {
+      nspdInfoRequest('/me/gis/api/nspd/search/?query=' + encodeURIComponent(cad)).then(function (r) {
         if (seq !== nspdInfoSeq) return;
-        var all = (r.body && r.body.data && r.body.data.features) || [];
-        /* Поиск НСПД сквозной (участки, здания, сооружения) — берём только
-           участок с точно таким номером. */
-        var feats = all.filter(function (f) {
-          var o = (f.properties || {}).options || {};
-          return o.cad_num === cad;
-        });
-        if (r.status === 401) {
-          renderNspdMessage('Сессия истекла — войдите заново.');
-        } else if (r.status === 403) {
-          renderNspdMessage('НСПД отклонил запрос поиска (HTTP 403).');
-        } else if (r.status !== 200 && r.status !== 404) {
-          renderNspdMessage('НСПД не ответил (HTTP ' + r.status + '). Попробуйте ещё раз.');
+        var err = nspdInfoError(r);
+        var feats = r.body.features || [];
+        if (err) {
+          renderNspdMessage(err);
         } else if (!feats.length) {
           renderNspdMessage('Участок ' + cad + ' в НСПД не найден.');
         } else {
@@ -2692,33 +2826,18 @@
       var x = R * e.lngLat.lng * Math.PI / 180;
       var y = R * Math.log(Math.tan(Math.PI / 4 + e.lngLat.lat * Math.PI / 360));
       var d = (half + 0.5) * res;
-      var url = '/me/gis/nspd/36048/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetFeatureInfo'
-        + '&LAYERS=36048&QUERY_LAYERS=36048&STYLES=&FORMAT=image/png'
-        + '&INFO_FORMAT=application/json&CRS=EPSG:3857&FEATURE_COUNT=5'
-        + '&WIDTH=' + (2 * half + 1) + '&HEIGHT=' + (2 * half + 1)
-        + '&I=' + half + '&J=' + half
-        + '&BBOX=' + [x - d, y - d, x + d, y + d].join(',');
+      var url = '/me/gis/api/nspd/info/?bbox=' + [x - d, y - d, x + d, y + d].join(',');
 
       clearNspdHighlight();
+      if (nspdIsBlocked()) { renderNspdMessage(nspdBlockedText()); return; }
       var seq = nspdInfoSeq;
       renderNspdMessage('Запрос в НСПД…');
-      /* Голый fetch, а не apiFetch: тот добавляет X-Requested-With, а запрос
-         GetFeatureInfo с этим заголовком защита НСПД отклоняет (403). */
-      fetch(url, { credentials: 'same-origin' }).then(function (resp) {
-        return resp.json().then(
-          function (j) { return { ok: resp.ok, status: resp.status, body: j }; },
-          function () { return { ok: false, status: resp.status, body: null }; });
-      }).then(function (r) {
+      nspdInfoRequest(url).then(function (r) {
         if (seq !== nspdInfoSeq) return;
-        var feats = (r.ok && r.body && r.body.features) || [];
-        if (!r.ok) {
-          /* 401 даёт только наш гейт (нет сессии). 403 у открытой страницы —
-             отказ защиты самого НСПД, а не нехватка прав на портале. */
-          renderNspdMessage(r.status === 401
-            ? 'Сессия истекла — войдите заново.'
-            : r.status === 403
-              ? 'НСПД отклонил запрос атрибутов (HTTP 403).'
-              : 'НСПД не ответил (HTTP ' + r.status + '). Попробуйте ещё раз.');
+        var err = nspdInfoError(r);
+        var feats = r.body.features || [];
+        if (err) {
+          renderNspdMessage(err);
         } else if (!feats.length) {
           renderNspdMessage('В этой точке участков НСПД нет.');
         } else {

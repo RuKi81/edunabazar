@@ -3216,11 +3216,110 @@ def nspd_tiles_auth(request: HttpRequest) -> HttpResponse:
     Django их не отдаёт. Этот эндпоинт только отвечает, можно ли пускать
     запрос: ``204`` — да, ``401``/``403`` — нет (других кодов
     ``auth_request`` не понимает). Доступ тот же, что у страницы ``/me/gis``.
+
+    Пока действует предохранитель (НСПД ответил ``403``, см.
+    ``services.nspd``) — тоже ``403``: nginx перестаёт ходить в НСПД за
+    тайлами для всех пользователей сразу.
     """
+    from .services import nspd
+
     gate = _require_gis_access(request, level='view')
     if gate:
         return gate
+    if nspd.block_remaining():
+        return JsonResponse({'error': 'nspd_blocked'}, status=403)
     return HttpResponse(status=204)
+
+
+def _nspd_features_response(request: HttpRequest, fetch) -> JsonResponse:
+    """Выполнить запрос ``fetch(user_agent)`` к НСПД и обернуть результат.
+
+    ``200 {features}`` — ответ НСПД; ``429`` с ``retry_after`` в секундах —
+    сработал лимит частоты (``rate_limited``) или предохранитель
+    (``nspd_blocked``); ``502`` — НСПД недоступен или ответил неожиданно.
+    Предохранитель — не ``503``: это штатное состояние, а 5xx Django пишет
+    в лог ошибок на каждый запрос.
+    """
+    from .services import nspd
+
+    try:
+        features = fetch(request.META.get('HTTP_USER_AGENT', ''))
+    except nspd.NspdBlocked as exc:
+        resp = JsonResponse(
+            {'error': 'nspd_blocked', 'retry_after': exc.retry_after}, status=429)
+    except nspd.NspdRateLimited as exc:
+        resp = JsonResponse(
+            {'error': 'rate_limited', 'retry_after': exc.retry_after}, status=429)
+    except nspd.NspdError:
+        resp = JsonResponse({'error': 'nspd_unavailable'}, status=502)
+    else:
+        resp = JsonResponse({'features': features})
+    resp['Cache-Control'] = 'no-store'
+    return resp
+
+
+# Окно запроса атрибутов — квадрат в несколько сотен метров вокруг клика;
+# больший размер означает, что запрос собран не нашей картой.
+_NSPD_INFO_MAX_SPAN_M = 50_000
+_NSPD_INFO_SIZE_PX = 101
+
+
+@require_http_methods(['GET'])
+def nspd_feature_info(request: HttpRequest) -> JsonResponse:
+    """GET — участок НСПД в центре окна ``?bbox=xmin,ymin,xmax,ymax`` (EPSG:3857)."""
+    import math
+
+    from .services import nspd
+
+    gate = _require_gis_access(request, level='view')
+    if gate:
+        return gate
+    try:
+        bbox = tuple(float(v) for v in request.GET.get('bbox', '').split(','))
+    except ValueError:
+        bbox = ()
+    if (len(bbox) != 4 or not all(math.isfinite(v) for v in bbox)
+            or not 0 < bbox[2] - bbox[0] <= _NSPD_INFO_MAX_SPAN_M
+            or not 0 < bbox[3] - bbox[1] <= _NSPD_INFO_MAX_SPAN_M):
+        return JsonResponse({'error': 'bad_bbox'}, status=400)
+    return _nspd_features_response(
+        request, lambda ua: nspd.feature_info(bbox, _NSPD_INFO_SIZE_PX, ua))
+
+
+@require_http_methods(['GET'])
+def nspd_search(request: HttpRequest) -> JsonResponse:
+    """GET — участок НСПД по кадастровому номеру ``?query=NN:NN:NNNNNNN:N``.
+
+    Принимается только кадастровый номер участка: произвольный поиск по
+    НСПД через наш IP не допускается.
+    """
+    from .services import nspd
+
+    gate = _require_gis_access(request, level='view')
+    if gate:
+        return gate
+    cad_num = request.GET.get('query', '').strip()
+    if not nspd.CAD_NUM_RE.match(cad_num):
+        return JsonResponse({'error': 'bad_query'}, status=400)
+    return _nspd_features_response(
+        request, lambda ua: nspd.search_parcel(cad_num, ua))
+
+
+@csrf_exempt
+@require_http_methods(['POST'])
+def nspd_report_block(request: HttpRequest) -> JsonResponse:
+    """POST — карта сообщает, что НСПД ответил ``403`` на запрос тайла.
+
+    Тайлы идут мимо Django (их проксирует nginx), поэтому об отказе НСПД
+    узнаёт только браузер. Включаем общий предохранитель; ответ —
+    сколько секунд он ещё действует.
+    """
+    from .services import nspd
+
+    gate = _require_gis_access(request, level='view')
+    if gate:
+        return gate
+    return JsonResponse({'retry_after': nspd.trip_block()})
 
 
 def _patch_raster_title(data, layer, update_fields):

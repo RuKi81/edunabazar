@@ -26,10 +26,15 @@
   `agrocosmos/services/countries.py`. Выборки регионов без явной страны
   должны фильтроваться по России (`DEFAULT_COUNTRY`).
 
-- Слой «Земельные участки (НСПД)» на `/me/gis`: тайлы проксирует nginx
-  (`location = /me/gis/nspd/36048/wms` в `deploy/nginx.conf`, гейт —
-  `my_fields.api.nspd_tiles_auth` через `auth_request`). Локально без nginx
-  слой пустой; в браузерных тестах запросы `/me/gis/nspd/**` подменять.
+- Слой «Земельные участки (НСПД)» на `/me/gis`: картинки проксирует и кэширует
+  nginx (`location = /me/gis/nspd/36048/wms` в `deploy/nginx.conf`, гейт —
+  `my_fields.api.nspd_tiles_auth` через `auth_request`); атрибуты по клику и
+  поиск по кадастровому номеру идут через Django (`my_fields/services/nspd.py`).
+  Локально без nginx слой пустой; в браузерных тестах подменять и
+  `/me/gis/nspd/**`, и `/me/gis/api/nspd/**` (иначе пойдут запросы в НСПД).
+- НСПД банит IP за частые запросы, а IP сервера общий для всех. Любое новое
+  обращение к НСПД — только через `services/nspd.py` (лимит частоты +
+  предохранитель на 403), не в обход и не пачками.
 
 ## Деплой
 
