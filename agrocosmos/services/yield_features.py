@@ -57,6 +57,10 @@ REPRO_WINDOW_DAYS = 20
 # детекции — иначе фичи признаём недостоверными.
 MIN_SEASON_OBSERVATIONS = 8
 
+# MODIS-композит — 16 дней, а ``acquired_date`` в ряду — его середина
+# (начало + 7 дней): снимки композита идут ещё 8 дней после этой даты.
+MODIS_COMPOSITE_TAIL_DAYS = 8
+
 
 # ── Контейнер результата ─────────────────────────────────────────────
 @dataclass
@@ -94,6 +98,56 @@ class YieldFeatureVector:
 
 
 # ── Внутренние утилиты ───────────────────────────────────────────────
+def load_ndvi_series(
+    region_ids,
+    years,
+    crop_type: str = 'arable',
+    source: str = DistrictNdviSeries.Source.MODIS,
+) -> dict[tuple[int, int], tuple[np.ndarray, np.ndarray]]:
+    """Area-weighted NDVI ряды субъектов одним запросом.
+
+    Возвращает {(region_id, year): (doy_array, ndvi_array)}, ряды
+    отсортированы по DOY; пар без данных в словаре нет. Берётся один
+    сенсор (``source``): ряды MODIS и Sentinel-2/Landsat одного района
+    лежат в таблице рядом, и смешивать их в одном профиле нельзя.
+    """
+    year_set = set(years)
+    if not year_set:
+        return {}
+    rows = (
+        DistrictNdviSeries.objects
+        .filter(
+            district__region_id__in=list(region_ids),
+            crop_type=crop_type,
+            source=source,
+            acquired_date__range=(
+                _dt.date(min(year_set), 1, 1), _dt.date(max(year_set), 12, 31),
+            ),
+        )
+        .values('district__region_id', 'acquired_date')
+        .annotate(
+            sum_n=Sum('sum_ndvi_area'),
+            sum_a=Sum('sum_area'),
+        )
+        .order_by('district__region_id', 'acquired_date')
+    )
+
+    acc: dict[tuple[int, int], tuple[list[int], list[float]]] = {}
+    for row in rows:
+        sum_a = row['sum_a'] or 0.0
+        day = row['acquired_date']
+        if sum_a <= 0 or day.year not in year_set:
+            continue
+        doys, ndvis = acc.setdefault((row['district__region_id'], day.year), ([], []))
+        doys.append(day.timetuple().tm_yday)
+        ndvis.append((row['sum_n'] or 0.0) / sum_a)
+
+    return {
+        key: (np.asarray(doys, dtype=np.int32), np.asarray(ndvis, dtype=np.float64))
+        for key, (doys, ndvis) in acc.items()
+    }
+
+
 def _aggregate_region_ndvi_series(
     region: Region,
     year: int,
@@ -104,33 +158,18 @@ def _aggregate_region_ndvi_series(
     Возвращает (doy_array, ndvi_array), отсортированный по DOY.
     Если данных нет — оба массива пустые.
     """
-    rows = (
-        DistrictNdviSeries.objects
-        .filter(
-            district__region=region,
-            crop_type=crop_type,
-            acquired_date__year=year,
-        )
-        .values('acquired_date')
-        .annotate(
-            sum_n=Sum('sum_ndvi_area'),
-            sum_a=Sum('sum_area'),
-        )
-        .order_by('acquired_date')
-    )
+    empty = (np.asarray([], dtype=np.int32), np.asarray([], dtype=np.float64))
+    series = load_ndvi_series([region.pk], [year], crop_type=crop_type)
+    return series.get((region.pk, year), empty)
 
-    doys: list[int] = []
-    ndvis: list[float] = []
-    for row in rows:
-        sum_a = row['sum_a'] or 0.0
-        if sum_a <= 0:
-            continue
-        ndvi = (row['sum_n'] or 0.0) / sum_a
-        doy = row['acquired_date'].timetuple().tm_yday
-        doys.append(doy)
-        ndvis.append(ndvi)
 
-    return np.asarray(doys, dtype=np.int32), np.asarray(ndvis, dtype=np.float64)
+def truncate_as_of(
+    doys: np.ndarray, ndvi: np.ndarray, cutoff_doy: int,
+    tail_days: int = MODIS_COMPOSITE_TAIL_DAYS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Оставить композиты, целиком снятые к ``cutoff_doy`` включительно."""
+    keep = doys + tail_days <= cutoff_doy
+    return doys[keep], ndvi[keep]
 
 
 def _smooth_series(ndvi: np.ndarray) -> np.ndarray:
@@ -244,18 +283,10 @@ def _integrate_ndvi(
 
 
 # ── Публичный API ────────────────────────────────────────────────────
-def compute_region_features(
-    region: Region,
-    year: int,
-    crop_type: str = 'arable',
+def compute_features_from_series(
+    doys: np.ndarray, ndvi: np.ndarray,
 ) -> Optional[YieldFeatureVector]:
-    """Полный пайплайн: NDVI ряд → фенология → 6 фичей.
-
-    Возвращает ``None`` если данных недостаточно (нет точек, низкая
-    амплитуда, не детектируется пик и т.п.) — caller должен это
-    обработать (пропустить запись или fallback).
-    """
-    doys, ndvi = _aggregate_region_ndvi_series(region, year, crop_type=crop_type)
+    """NDVI ряд → фенология → 6 фичей; ``None`` если данных недостаточно."""
     if len(doys) == 0:
         return None
 
@@ -295,6 +326,21 @@ def compute_region_features(
         eos_doy=pheno['eos_doy'],
         season_mean_ndvi=season_mean,
     )
+
+
+def compute_region_features(
+    region: Region,
+    year: int,
+    crop_type: str = 'arable',
+) -> Optional[YieldFeatureVector]:
+    """Полный пайплайн: NDVI ряд → фенология → 6 фичей.
+
+    Возвращает ``None`` если данных недостаточно (нет точек, низкая
+    амплитуда, не детектируется пик и т.п.) — caller должен это
+    обработать (пропустить запись или fallback).
+    """
+    doys, ndvi = _aggregate_region_ndvi_series(region, year, crop_type=crop_type)
+    return compute_features_from_series(doys, ndvi)
 
 
 def is_season_complete(year: int, today: Optional[_dt.date] = None) -> bool:
