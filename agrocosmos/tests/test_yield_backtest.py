@@ -122,23 +122,40 @@ class AsofFeaturesTests(SimpleTestCase):
             sorted(june),
             ['indvi', 'ndvi_last', 'ndvi_max', 'ndvi_slope', 'ndvi_spring'],
         )
+        self.assertIn('ndvi_summer', compute_asof_features(MODIS_DOYS, self.curve, 205))
+
+    def test_values_on_daily_interpolated_series(self):
+        # Горизонт 205 → правый край на 190-й день, между композитами 184 и 200.
         august = compute_asof_features(MODIS_DOYS, self.curve, 205)
-        self.assertIn('ndvi_summer', august)
-        at = dict(zip(MODIS_DOYS.tolist(), self.curve.tolist()))
-        self.assertAlmostEqual(august['ndvi_last'], at[200])
-        self.assertAlmostEqual(august['ndvi_max'], at[184])
-        self.assertAlmostEqual(august['ndvi_slope'], at[200] - at[168])
-        self.assertAlmostEqual(august['ndvi_spring'], np.mean([at[d] for d in (88, 104, 120, 136)]))
-        self.assertAlmostEqual(august['ndvi_summer'], np.mean([at[d] for d in (152, 168, 184, 200)]))
+        daily = np.interp(np.arange(72, 191), MODIS_DOYS, self.curve)
+        self.assertAlmostEqual(august['ndvi_last'], daily[-1])
+        self.assertAlmostEqual(august['ndvi_max'], daily.max())
+        self.assertAlmostEqual(august['ndvi_slope'], daily[-1] - daily[-33])
+        self.assertAlmostEqual(august['indvi'], daily.sum())
+        self.assertAlmostEqual(august['ndvi_spring'], daily[88 - 72:136 - 72 + 1].mean())
+        self.assertAlmostEqual(august['ndvi_summer'], daily[152 - 72:].mean())
 
     def test_missing_composite_is_interpolated(self):
         full = compute_asof_features(MODIS_DOYS, self.curve, 144)
-        keep = MODIS_DOYS != 120
+        keep = MODIS_DOYS != 104
         gappy = compute_asof_features(MODIS_DOYS[keep], self.curve[keep], 144)
         self.assertEqual(gappy['ndvi_last'], full['ndvi_last'])
         self.assertAlmostEqual(gappy['ndvi_spring'], full['ndvi_spring'], delta=0.02)
 
-    def test_series_must_reach_horizon(self):
+    def test_shifted_composite_dates_give_close_features(self):
+        # Тот же сезон, но композиты сдвинуты на 8 дней (0, 16, 32, …):
+        # признаки должны остаться сопоставимыми на каждую дату прогноза.
+        shifted = MODIS_DOYS + 8
+        curve = 0.15 + 0.65 * np.exp(-((shifted - 190) / 45.0) ** 2)
+        for horizon in (144, 174, 205, 280):
+            base = compute_asof_features(MODIS_DOYS, self.curve, horizon)
+            moved = compute_asof_features(shifted, curve, horizon)
+            self.assertEqual(sorted(moved), sorted(base))
+            self.assertAlmostEqual(moved['ndvi_last'], base['ndvi_last'], delta=0.02)
+            self.assertAlmostEqual(moved['ndvi_spring'], base['ndvi_spring'], delta=0.01)
+
+    def test_stale_series_has_no_features(self):
+        # Правый край — 129-й день, а последнее наблюдение на 120-й.
         keep = MODIS_DOYS < 136
         self.assertIsNone(compute_asof_features(MODIS_DOYS[keep], self.curve[keep], 144))
 
@@ -153,6 +170,14 @@ class AsofFeaturesTests(SimpleTestCase):
 
     def test_too_early_horizon(self):
         self.assertIsNone(compute_asof_features(MODIS_DOYS, self.curve, 90))
+
+    def test_season_end_ignores_missing_late_composites(self):
+        # Поздней осенью композиты выпадают из-за снега.
+        keep = MODIS_DOYS <= 280
+        self.assertEqual(
+            compute_asof_features(MODIS_DOYS[keep], self.curve[keep], 280),
+            compute_asof_features(MODIS_DOYS, self.curve, 280),
+        )
 
 
 class ErrorMetricsTests(SimpleTestCase):
@@ -224,6 +249,16 @@ class PredictOutOfSampleTests(SimpleTestCase):
         self.assertTrue(np.isnan(pred[0]))
         self.assertFalse(np.isnan(pred[1:]).any())
 
+    def test_without_intercept_forecast_is_not_shifted_by_training_mean(self):
+        # Аномалия = сигнал + «погода года»; у проверочного года она своя.
+        year_effect = np.repeat([1.0, 1.0, 1.0, -3.0], 15)
+        y = self.y + year_effect
+        shifted = predict_out_of_sample(self.X, y, self.years, alpha=1.0)
+        plain = predict_out_of_sample(self.X, y, self.years, alpha=1.0, fit_intercept=False)
+        last = self.years == 2023
+        np.testing.assert_allclose(shifted[last] - plain[last], y[~last].mean())
+        self.assertLess(_rmse(plain[last], y[last]), _rmse(shifted[last], y[last]))
+
     def test_trend_shift_is_mean_anomaly_of_training_years(self):
         y = np.repeat([1.0, 2.0, 3.0, 6.0], 15)
         loyo = predict_trend_shift(y, self.years)
@@ -289,6 +324,24 @@ class BacktestTests(SimpleTestCase):
             v = _variant(self.result, c['cutoff'], 'asof')
             self.assertEqual(v['model']['n'], 48)
             self.assertGreater(v['skill_pct'], 10.0)
+
+    def test_year_with_shifted_composites_keeps_asof_features(self):
+        # В 2023 году композиты сдвинуты на 8 дней — как в реальных данных.
+        series = dict(self.series)
+        for (rid, year), (doys, ndvi) in self.series.items():
+            if year == 2023:
+                series[(rid, year)] = (doys + 8, ndvi)
+        result = backtest(self.facts, series)
+        for c in result['cutoffs']:
+            v = _variant(result, c['cutoff'], 'asof')
+            self.assertEqual(v['features_by_year'], {y: 12 for y in NDVI_YEARS})
+
+    def test_features_by_year(self):
+        self.assertEqual(_variant(self.result, '06-01')['features_by_year'], {})
+        self.assertEqual(
+            _variant(self.result, SEASON_END)['features_by_year'],
+            {y: 12 for y in NDVI_YEARS},
+        )
 
     def test_per_year_breakdown(self):
         per_year = _variant(self.result, SEASON_END)['per_year']

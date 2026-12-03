@@ -151,6 +151,12 @@ class Command(BaseCommand):
             return f'признаки не считаются ни для одной из {n_pairs} пар'
         return f'мало данных для обучения (признаки есть у {variant["n_features"]} из {n_pairs} пар)'
 
+    def _print_coverage(self, variant, n_pairs):
+        """По каким годам признаки посчитались — если не по всем парам."""
+        if 0 < variant['n_features'] < n_pairs:
+            by_year = ', '.join(f'{y}: {n}' for y, n in variant['features_by_year'].items())
+            self.stdout.write(f'      признаки посчитаны для пар по годам — {by_year}')
+
     def _print_cutoffs(self, cutoffs, *, per_year):
         for c in cutoffs:
             self.stdout.write('')
@@ -168,8 +174,9 @@ class Command(BaseCommand):
         self.stdout.write('')
         self.stdout.write(
             '  «модель», «тренд», «без NDVI» — RMSE в т/га на одних и тех же парах субъект × год. '
-            '«без NDVI» — тренд плюс средняя аномалия обучающих лет. Выигрыш — на сколько '
-            'процентов RMSE модели ниже RMSE тренда; минус значит, что тренд точнее.'
+            '«без NDVI» — тренд плюс средняя аномалия обучающих лет; так же сдвигает тренд '
+            'только «v1, как на проде». Выигрыш — на сколько процентов RMSE модели ниже '
+            'RMSE тренда; минус значит, что тренд точнее.'
         )
 
     def _print_variant(self, variant, n_pairs, *, per_year):
@@ -179,12 +186,14 @@ class Command(BaseCommand):
             self.stdout.write(
                 f'    {label:<{LABEL_WIDTH}}{"—":>5}  {self._no_model_reason(variant, n_pairs)}'
             )
+            self._print_coverage(variant, n_pairs)
             return
         self.stdout.write(
             f'    {label:<{LABEL_WIDTH}}{model["n"]:>5}  {model["rmse"]:>7.3f}  {trend["rmse"]:>7.3f}  '
             f'{no_ndvi["rmse"]:>8.3f}  {model["mape"]:>9.1f} %  {trend["mape"]:>8.1f} %  '
             f'{_signed_pct(variant["skill_pct"]):>9}'
         )
+        self._print_coverage(variant, n_pairs)
         if per_year:
             for year, m in variant['per_year'].items():
                 self.stdout.write(

@@ -28,12 +28,11 @@ from django.db.models import Max, Min
 from agrocosmos.models import CropYieldStat, DistrictNdviSeries
 from agrocosmos.services.countries import DEFAULT_COUNTRY
 from agrocosmos.services.yield_features import (
-    MODIS_COMPOSITE_TAIL_DAYS, SEASON_DOY_END, compute_asof_features,
+    ASOF_SEASON_END_DOY, MODIS_COMPOSITE_TAIL_DAYS, compute_asof_features,
     compute_features_from_series, load_ndvi_series, truncate_as_of,
 )
 from agrocosmos.services.yield_model import (
     MIN_BASELINE_YEARS, apply_scaler, fit_ridge, fit_scaler, predict_anomaly,
-    search_best_alpha,
 )
 
 # Даты прогноза в формате «ММ-ДД».
@@ -46,6 +45,7 @@ SCHEMES = ('loyo', 'walk-forward')
 
 TREND_WINDOW = 10
 DEFAULT_ALPHA = 1.0
+ALPHA_GRID = (0.01, 0.1, 1.0, 3.0, 10.0, 30.0, 100.0)
 MIN_TRAIN_SAMPLES = 10
 
 
@@ -57,7 +57,7 @@ def _v1_features(doys, ndvi, doy) -> Optional[dict]:
 
 
 def _asof_features(doys, ndvi, doy) -> Optional[dict]:
-    horizon = SEASON_DOY_END if doy is None else doy - MODIS_COMPOSITE_TAIL_DAYS
+    horizon = ASOF_SEASON_END_DOY if doy is None else doy - MODIS_COMPOSITE_TAIL_DAYS
     return compute_asof_features(doys, ndvi, horizon)
 
 
@@ -69,17 +69,21 @@ class Variant:
     ``by_region`` — признаки берутся как отклонение от нормы субъекта, а не
     в абсолютных значениях: цель модели — отклонение урожайности от тренда
     этого же субъекта.
+    ``shift_trend`` — модель вдобавок сдвигает тренд на среднюю аномалию
+    обучающих лет (свободный член регрессии). При нескольких годах обучения
+    это среднее отражает погоду именно этих лет, а не ошибку тренда.
     """
     name: str
     label: str
     extract: Callable[[np.ndarray, np.ndarray, Optional[int]], Optional[dict]]
     by_region: bool
+    shift_trend: bool
 
 
 VARIANTS = (
-    Variant('v1', 'v1, как на проде', _v1_features, by_region=False),
-    Variant('v1_rel', 'v1, от нормы субъекта', _v1_features, by_region=True),
-    Variant('asof', 'на дату, от нормы субъекта', _asof_features, by_region=True),
+    Variant('v1', 'v1, как на проде', _v1_features, by_region=False, shift_trend=True),
+    Variant('v1_rel', 'v1, от нормы субъекта', _v1_features, by_region=True, shift_trend=False),
+    Variant('asof', 'на дату, от нормы субъекта', _asof_features, by_region=True, shift_trend=False),
 )
 
 
@@ -114,12 +118,34 @@ def _train_mask(years: np.ndarray, test_year: int, scheme: str) -> np.ndarray:
     return (years < test_year) if scheme == 'walk-forward' else (years != test_year)
 
 
-def _select_alpha(X: np.ndarray, y: np.ndarray, years: np.ndarray) -> float:
+def _fit_predict(X_tr, y_tr, X_te, alpha: float, fit_intercept: bool) -> np.ndarray:
+    """Ridge на обучающих строках → прогноз аномалии для проверочных.
+
+    Признаки перед подгонкой центрируются, поэтому коэффициенты от
+    свободного члена не зависят: модель без него — та же, но без сдвига на
+    среднюю аномалию обучающих лет.
+    """
+    mean, std = fit_scaler(X_tr)
+    beta, intercept = fit_ridge(apply_scaler(X_tr, mean, std), y_tr, alpha=alpha)
+    return predict_anomaly(X_te, mean, std, beta, intercept if fit_intercept else 0.0)
+
+
+def _select_alpha(X: np.ndarray, y: np.ndarray, years: np.ndarray, fit_intercept: bool) -> float:
     """Подбор α по LOYO внутри обучающей выборки (без проверочного года)."""
-    counts = np.unique(years, return_counts=True)[1]
-    if len(counts) < 2 or len(y) - counts.max() < MIN_TRAIN_SAMPLES:
+    unique, counts = np.unique(years, return_counts=True)
+    if len(unique) < 2 or len(y) - counts.max() < MIN_TRAIN_SAMPLES:
         return DEFAULT_ALPHA
-    return search_best_alpha(X, y, years)[0]
+
+    def rmse(alpha):
+        errors = np.concatenate([
+            y[years == year] - _fit_predict(
+                X[years != year], y[years != year], X[years == year], alpha, fit_intercept,
+            )
+            for year in unique
+        ])
+        return float(np.sqrt(np.mean(errors ** 2)))
+
+    return min(ALPHA_GRID, key=rmse)
 
 
 def relative_to_group(X: np.ndarray, groups: np.ndarray, train: np.ndarray) -> np.ndarray:
@@ -144,12 +170,13 @@ def relative_to_group(X: np.ndarray, groups: np.ndarray, train: np.ndarray) -> n
 def predict_out_of_sample(
     X: np.ndarray, y: np.ndarray, years: np.ndarray,
     scheme: str = 'loyo', alpha: Optional[float] = None,
-    groups: Optional[np.ndarray] = None,
+    groups: Optional[np.ndarray] = None, fit_intercept: bool = True,
 ) -> np.ndarray:
     """Прогноз аномалии для каждого года моделью, которая его не видела.
 
     С ``groups`` признаки берутся как отклонение от нормы группы
-    (см. ``relative_to_group``). ``NaN`` там, где прогноз не построен:
+    (см. ``relative_to_group``). Без ``fit_intercept`` прогноз не сдвигается
+    на среднюю аномалию обучающих лет. ``NaN`` там, где прогноз не построен:
     мало обучающих точек или у группы нет нормы.
     """
     pred = np.full(len(y), np.nan)
@@ -164,10 +191,8 @@ def predict_out_of_sample(
         if train.sum() < MIN_TRAIN_SAMPLES or not test.any():
             continue
         X_tr, y_tr = X_fold[train], y[train]
-        a = alpha if alpha is not None else _select_alpha(X_tr, y_tr, years[train])
-        mean, std = fit_scaler(X_tr)
-        beta, intercept = fit_ridge(apply_scaler(X_tr, mean, std), y_tr, alpha=a)
-        pred[test] = predict_anomaly(X_fold[test], mean, std, beta, intercept)
+        a = alpha if alpha is not None else _select_alpha(X_tr, y_tr, years[train], fit_intercept)
+        pred[test] = _fit_predict(X_tr, y_tr, X_fold[test], a, fit_intercept)
     return pred
 
 
@@ -213,8 +238,12 @@ def _extract_features(extract, cutoff, pairs, series) -> list[tuple]:
 
 def _evaluate_variant(variant, rows, scheme, alpha) -> dict:
     """Точность модели, тренда и тренда с поправкой на одной выборке."""
+    features_by_year: dict[int, int] = {}
+    for row in rows:
+        features_by_year[row[1]] = features_by_year.get(row[1], 0) + 1
     out = {
         'name': variant.name, 'label': variant.label, 'n_features': len(rows),
+        'features_by_year': dict(sorted(features_by_year.items())),
         'feature_names': [], 'model': None, 'trend': None, 'no_ndvi': None,
         'skill_pct': None, 'per_year': {},
     }
@@ -232,6 +261,7 @@ def _evaluate_variant(variant, rows, scheme, alpha) -> dict:
     pred = predict_out_of_sample(
         X, anomaly, years, scheme, alpha,
         groups=regions if variant.by_region else None,
+        fit_intercept=variant.shift_trend,
     )
     ok = ~np.isnan(pred)
     if not ok.any():

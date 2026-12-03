@@ -61,15 +61,23 @@ MIN_SEASON_OBSERVATIONS = 8
 # (начало + 7 дней): снимки композита идут ещё 8 дней после этой даты.
 MODIS_COMPOSITE_TAIL_DAYS = 8
 
-# Признаки «на дату» считаются на сетке середин композитов MODIS
-# (DOY 72, 88, …). Окна: весна — сигнал озимых, лето — яровых.
-ASOF_GRID_START = 72
-ASOF_GRID_STEP = 16
+# Признаки «на дату» считаются по ряду, приведённому к дневному шагу, и
+# не зависят от того, на какие дни года пришлись композиты.
+ASOF_START_DOY = 72
 ASOF_MIN_POINTS = 3
+# Правый край — за 15 дней до горизонта: у 16-дневных композитов с любой
+# фазой найдётся наблюдение не раньше этого дня, и ряд на краю
+# интерполируется, а не продлевается за последнее наблюдение.
+ASOF_EDGE_LAG_DAYS = 15
+ASOF_SLOPE_DAYS = 32
+# Окна: весна — сигнал озимых, лето — яровых.
 ASOF_WINDOWS = {
     'ndvi_spring': (88, 136),
     'ndvi_summer': (152, 200),
 }
+# Горизонт «после сезона»: конец сентября — зерновые отвегетировали, а
+# снега, из-за которого поздние композиты выпадают, ещё нет.
+ASOF_SEASON_END_DOY = 280
 
 
 # ── Контейнер результата ─────────────────────────────────────────────
@@ -343,27 +351,32 @@ def compute_asof_features(
 ) -> Optional[dict]:
     """Признаки «на дату»: только по наблюдениям до ``horizon_doy`` включительно.
 
-    Ряд приводится к сетке композитов MODIS линейной интерполяцией, чтобы
-    пропуски и нестандартные даты не меняли смысл признаков; до первого
-    наблюдения (снег) берётся его значение. Состав признаков зависит только
-    от горизонта: летнее окно появляется, когда до него дошёл ряд.
-    ``None`` — наблюдений мало или ряд не доходит до горизонта.
+    Ряд линейно интерполируется по дням от ``ASOF_START_DOY`` до правого
+    края (горизонт − ``ASOF_EDGE_LAG_DAYS``): пропуски и сдвиг дат
+    композитов не меняют смысл признаков. До первого наблюдения (снег)
+    берётся его значение. Состав признаков зависит только от горизонта:
+    летнее окно появляется, когда до него дошёл правый край.
+    ``None`` — наблюдений мало, горизонт слишком ранний или последнее
+    наблюдение раньше правого края.
     """
     keep = doys <= horizon_doy
     doys, ndvi = doys[keep], ndvi[keep]
-    grid = np.arange(ASOF_GRID_START, horizon_doy + 1, ASOF_GRID_STEP)
-    if min(len(grid), len(doys)) < ASOF_MIN_POINTS or doys.max() < grid[-1]:
+    end = horizon_doy - ASOF_EDGE_LAG_DAYS
+    if len(doys) < ASOF_MIN_POINTS or end - ASOF_SLOPE_DAYS < ASOF_START_DOY:
+        return None
+    if doys[-1] < end:
         return None
 
-    values = np.interp(grid, doys, ndvi)
+    days = np.arange(ASOF_START_DOY, end + 1)
+    values = np.interp(days, doys, ndvi)
     features = {
         'ndvi_last': float(values[-1]),
         'ndvi_max': float(values.max()),
-        'indvi': float(np.trapezoid(values, grid)),
-        'ndvi_slope': float(values[-1] - values[-3]),
+        'indvi': float(values.sum()),
+        'ndvi_slope': float(values[-1] - values[-1 - ASOF_SLOPE_DAYS]),
     }
-    for name, (start, end) in ASOF_WINDOWS.items():
-        window = (grid >= start) & (grid <= end)
+    for name, (start, stop) in ASOF_WINDOWS.items():
+        window = (days >= start) & (days <= stop)
         if window.any():
             features[name] = float(values[window].mean())
     return features
