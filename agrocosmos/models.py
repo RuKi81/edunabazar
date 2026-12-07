@@ -959,7 +959,7 @@ class GeeApiMetric(models.Model):
     """Дневной агрегат вызовов Google Earth Engine API.
 
     Инкрементируется через ``services.gee_client`` для каждого
-    ``computePixels`` вызова. Используется для мониторинга расхода
+    запроса (``computePixels``, ``getInfo``). Используется для мониторинга расхода
     квоты GEE в админ-панели (нет публичного quota API у Earth Engine,
     поэтому мы считаем вызовы сами).
     """
@@ -1369,6 +1369,42 @@ class YieldForecast(models.Model):
             f'[{self.ci_lower:.2f}; {self.ci_upper:.2f}] т/га '
             f'(at {self.forecasted_at})'
         )
+
+
+class RegionWeatherDaily(models.Model):
+    """Суточная погода субъекта по реанализу ERA5-Land.
+
+    Значения усреднены по пашне субъекта: среднее по районам с весом
+    «площадь пашни района» из слоя угодий. У субъектов, где пашни в
+    районах нет, — по всей территории. Загружается командой
+    ``fetch_weather``; из этих рядов считаются погодные признаки прогноза
+    урожайности.
+    """
+    region = models.ForeignKey(
+        Region, on_delete=models.CASCADE, related_name='weather_daily',
+    )
+    day = models.DateField(verbose_name='Сутки (UTC)')
+    precip_mm = models.FloatField(verbose_name='Осадки, мм')
+    temp_mean_c = models.FloatField(verbose_name='Средняя температура воздуха, °C')
+    temp_min_c = models.FloatField(verbose_name='Минимальная температура воздуха, °C')
+    temp_max_c = models.FloatField(verbose_name='Максимальная температура воздуха, °C')
+    soil_water_1 = models.FloatField(verbose_name='Влажность почвы 0–7 см, м³/м³')
+    soil_water_2 = models.FloatField(verbose_name='Влажность почвы 7–28 см, м³/м³')
+    soil_water_3 = models.FloatField(verbose_name='Влажность почвы 28–100 см, м³/м³')
+    snow_we_mm = models.FloatField(verbose_name='Снег, мм водного эквивалента')
+
+    class Meta:
+        db_table = 'agro_region_weather_daily'
+        verbose_name = 'Суточная погода субъекта'
+        verbose_name_plural = 'Суточная погода субъектов'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['region', 'day'], name='rwd_unique_region_day',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.region_id} / {self.day}: {self.temp_mean_c:.1f} °C, {self.precip_mm:.1f} мм'
 
 
 class FarmlandTrainingLabel(models.Model):

@@ -42,6 +42,11 @@
   датированы серединой 16-дневного композита, поэтому «данные на дату» — это
   `yield_features.truncate_as_of`, а не фильтр `acquired_date <= дата`.
 
+- Погода для прогноза урожайности — `RegionWeatherDaily` (ERA5-Land, сутки ×
+  субъект, среднее по пашне), команда `fetch_weather`: с `--date-from` грузит
+  архив, без него догружает новые сутки (cron). Табличные запросы к Earth
+  Engine (`getInfo`) — через `gee_client.get_info`: общий лимит частоты и метрики.
+
 ## Деплой
 
 - Push в `main` → CI (flake8, тесты) → автодеплой на VM1; см. `ARCHITECTURE.md` §10.

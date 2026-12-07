@@ -1,5 +1,6 @@
 """
-Wrapper around ``ee.data.computePixels`` that adds three things:
+Wrapper around Earth Engine requests (``ee.data.computePixels`` and
+``getInfo``) that adds three things:
 
 1. **Rate-limiter** (Redis-backed via Django cache) — prevents us from
    exceeding a configurable per-minute budget.  Earth Engine has no
@@ -16,7 +17,8 @@ Wrapper around ``ee.data.computePixels`` that adds three things:
 
 All other code paths (``services/gee_download.py``,
 ``services/satellite_modis_raster.py``) should route
-``ee.data.computePixels`` through :func:`call_compute_pixels`.
+``ee.data.computePixels`` through :func:`call_compute_pixels`; table
+requests (``reduceRegions(...).getInfo()``) go through :func:`get_info`.
 """
 from __future__ import annotations
 
@@ -133,7 +135,7 @@ def _bump(field: str, amount: int = 1, *, last_error: str | None = None) -> None
 
 
 # ---------------------------------------------------------------------------
-# Public: call_compute_pixels
+# Public: call_compute_pixels, get_info
 # ---------------------------------------------------------------------------
 
 def call_compute_pixels(params: dict) -> bytes:
@@ -143,6 +145,24 @@ def call_compute_pixels(params: dict) -> bytes:
     non-throttle errors, or :class:`GeeRateLimitExceeded` when retries
     on throttling errors are exhausted.
     """
+    return _call_with_limits(
+        lambda: ee.data.computePixels(params),
+        size_of=lambda content: len(content) if content else 0,
+    )
+
+
+def get_info(ee_object):
+    """``ee_object.getInfo()`` with the same rate limiting, retries and
+    metrics as :func:`call_compute_pixels`."""
+    return _call_with_limits(ee_object.getInfo)
+
+
+def _call_with_limits(request, size_of=None):
+    """Run ``request()`` under the rate limiter, retrying on throttling.
+
+    ``size_of(result)`` → bytes for the daily ``bytes_downloaded`` metric;
+    ``None`` for requests whose payload is not worth counting.
+    """
     max_retries = _cfg('GEE_MAX_RETRIES', DEFAULT_MAX_RETRIES)
     base = _cfg('GEE_BACKOFF_BASE_SEC', DEFAULT_BACKOFF_BASE_SEC)
 
@@ -150,10 +170,11 @@ def call_compute_pixels(params: dict) -> bytes:
     for attempt in range(max_retries + 1):
         _acquire_slot()
         try:
-            content = ee.data.computePixels(params)
+            result = request()
             _bump('calls')
-            _bump('bytes_downloaded', len(content) if content else 0)
-            return content
+            if size_of is not None:
+                _bump('bytes_downloaded', size_of(result))
+            return result
         except Exception as exc:
             last_exc = exc
             if _is_throttle_error(exc):
