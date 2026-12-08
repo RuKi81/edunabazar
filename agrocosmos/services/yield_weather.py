@@ -35,6 +35,9 @@ SEASON_END_MONTH_DAY = (9, 30)
 
 MIN_WINDOW_DAYS = 15
 RECENT_DAYS = 30
+# Климатические зоны: по средней температуре этих месяцев.
+N_ZONES = 3
+ZONE_MONTHS = (5, 6, 7, 8)
 BASE_TEMP_C = 5.0     # сумма тепла: градусо-дни выше этой температуры
 HEAT_TEMP_C = 28.0    # жара: градусо-дни максимальной температуры выше этой
 
@@ -106,6 +109,33 @@ def load_weather(region_ids, date_from: date, date_to: date) -> dict[int, Region
         values[ROOT_ZONE] = sum(values[field] * cm for field, cm in _SOIL_LAYERS_CM) / depth
         weather[region_id] = RegionWeather(date_from, values)
     return weather
+
+
+def climate_zones(weather: dict[int, RegionWeather], n_zones: int = N_ZONES) -> dict[int, int]:
+    """Климатическая зона субъекта: 0 — самые прохладные, ``n_zones - 1`` —
+    самые тёплые.
+
+    Зоны — равные по числу субъектов группы по средней температуре
+    мая–августа за все загруженные годы. Субъект без данных зоны не получает.
+    """
+    months: dict[tuple, np.ndarray] = {}
+    warmth = {}
+    for region_id, region in weather.items():
+        temperature = region.values['temp_mean_c']
+        key = (region.start, len(temperature))
+        if key not in months:
+            months[key] = np.array([
+                (region.start + timedelta(days=i)).month for i in range(len(temperature))
+            ])
+        summer = temperature[np.isin(months[key], ZONE_MONTHS)]
+        summer = summer[~np.isnan(summer)]
+        if len(summer):
+            warmth[region_id] = float(summer.mean())
+    ordered = sorted(warmth, key=lambda region_id: (warmth[region_id], region_id))
+    return {
+        region_id: min(rank * n_zones // len(ordered), n_zones - 1)
+        for rank, region_id in enumerate(ordered)
+    }
 
 
 def weather_horizon(year: int, cutoff_doy: Optional[int]) -> date:

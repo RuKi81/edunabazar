@@ -51,6 +51,10 @@ def _signed_pct(value) -> str:
     return '—' if value is None else f'{value:+.1f} %'
 
 
+def _thirds(shares) -> str:
+    return ' / '.join(f'{share * 100:.0f} %' for share in shares)
+
+
 def _span(years) -> str:
     return f'{years[0]}–{years[1]}' if years else 'нет'
 
@@ -60,6 +64,7 @@ LABEL_WIDTH = 28
 
 class Command(BaseCommand):
     help = 'Бэктест прогноза урожайности по датам прогноза против прогноза «по тренду»'
+    _intervals = False
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -88,6 +93,11 @@ class Command(BaseCommand):
             '--per-year', action='store_true',
             help='Показать разбивку по годам',
         )
+        parser.add_argument(
+            '--intervals', action='store_true',
+            help='Показать, как часто факт попадает в интервал 80 %% при низкой, '
+                 'средней и высокой урожайности',
+        )
 
     def handle(self, *args, **opts):
         crop = opts['crop']
@@ -111,6 +121,7 @@ class Command(BaseCommand):
 
         self._print_inputs(result)
         self._print_trend(result['trend_all'])
+        self._intervals = opts['intervals']
         self._print_cutoffs(result['cutoffs'], per_year=opts['per_year'])
 
     def _print_inputs(self, result):
@@ -202,6 +213,13 @@ class Command(BaseCommand):
                 f'      все годы {every["years"][0]}–{every["years"][1]} (n={every["n"]}): '
                 f'модель {every["rmse_model"]:.3f}, тренд {every["rmse_trend"]:.3f}, '
                 f'выигрыш {_signed_pct(every["skill_pct"])}'
+            )
+        if self._intervals and variant['coverage']:
+            coverage = variant['coverage']
+            self.stdout.write(
+                f'      факт внутри интервала 80 % (низкая / средняя / высокая урожайность): '
+                f'одной ширины — {_thirds(coverage["absolute"])}; '
+                f'в долях тренда — {_thirds(coverage["relative"])}'
             )
         if per_year:
             for year, m in variant['per_year'].items():

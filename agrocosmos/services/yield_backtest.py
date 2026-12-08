@@ -42,7 +42,7 @@ from agrocosmos.services.yield_model import (
     MIN_BASELINE_YEARS, apply_scaler, fit_ridge, fit_scaler, predict_anomaly,
 )
 from agrocosmos.services.yield_weather import (
-    compute_weather_features, load_weather, weather_horizon,
+    climate_zones, compute_weather_features, load_weather, weather_horizon,
 )
 
 # Даты прогноза в формате «ММ-ДД».
@@ -91,6 +91,9 @@ class Variant:
     by_region: bool
     shift_trend: bool
     weather: bool = False
+    # Отдельная модель на каждую климатическую зону: жара и влага по-разному
+    # сказываются на урожае на юге и в Сибири.
+    by_zone: bool = False
 
 
 VARIANTS = (
@@ -100,6 +103,10 @@ VARIANTS = (
     Variant('weather', 'погода, от нормы', None, by_region=True, shift_trend=False, weather=True),
     Variant('weather_ndvi', 'погода + NDVI на дату', _asof_features, by_region=True,
             shift_trend=False, weather=True),
+    Variant('weather_zones', 'погода по зонам', None, by_region=True, shift_trend=False,
+            weather=True, by_zone=True),
+    Variant('weather_ndvi_zones', 'погода + NDVI по зонам', _asof_features, by_region=True,
+            shift_trend=False, weather=True, by_zone=True),
 )
 
 
@@ -330,7 +337,60 @@ def _weather_features(cutoff, samples, weather) -> list:
     return out
 
 
-def _evaluate_variant(variant, samples, in_pairs, ndvi, weather, scheme, alpha) -> dict:
+def _predict_by_zone(variant, zone, X, X_ndvi, anomaly, years, groups, scheme, alpha) -> np.ndarray:
+    """Прогноз аномалии; при нескольких зонах — своя модель на каждую.
+
+    Выборки без зоны (``-1``) остаются без прогноза.
+    """
+    pred = np.full(len(anomaly), np.nan)
+    for value in np.unique(zone[zone >= 0]):
+        part = zone == value
+        part_groups = groups[part] if groups is not None else None
+        if X_ndvi is not None:
+            pred[part] = predict_two_stage(
+                X[part], X_ndvi[part], anomaly[part], years[part], scheme, alpha, groups=part_groups,
+            )
+        else:
+            pred[part] = predict_out_of_sample(
+                X[part], anomaly[part], years[part], scheme, alpha,
+                groups=part_groups, fit_intercept=variant.shift_trend,
+            )
+    return pred
+
+
+def interval_coverage(error: np.ndarray, trend: np.ndarray) -> Optional[dict]:
+    """Как часто факт попадает в интервал 80 % — по третям выборок с низкой,
+    средней и высокой урожайностью.
+
+    ``absolute`` — интервал одной ширины в т/га для всех; ``relative`` —
+    ширина пропорциональна тренду субъекта. У хорошего интервала во всех
+    третях около 0.8.
+    """
+    usable = trend > 0
+    error, trend = error[usable], trend[usable]
+    if len(error) < 30:
+        return None
+    third = np.digitize(trend, np.quantile(trend, [1 / 3, 2 / 3]))
+    coverage = {}
+    for kind, scaled in (('absolute', error), ('relative', error / trend)):
+        low, high = np.quantile(scaled, [0.10, 0.90])
+        inside = (scaled >= low) & (scaled <= high)
+        coverage[kind] = [float(inside[third == k].mean()) for k in range(3)]
+    return coverage
+
+
+def _complete_pairs_by_year(variant, samples, in_pairs, ndvi, weather) -> dict[int, int]:
+    """Сколько пар с рядом NDVI имеют все признаки варианта, по годам."""
+    by_year: dict[int, int] = {}
+    for i, sample in enumerate(samples):
+        has_ndvi = variant.ndvi is None or ndvi[i] is not None
+        has_weather = not variant.weather or weather[i] is not None
+        if in_pairs[i] and has_ndvi and has_weather:
+            by_year[sample[1]] = by_year.get(sample[1], 0) + 1
+    return by_year
+
+
+def _evaluate_variant(variant, samples, in_pairs, ndvi, weather, scheme, alpha, zones) -> dict:
     """Точность модели, тренда и тренда со сдвигом на одной выборке.
 
     ``ndvi`` и ``weather`` — признаки по выборкам (``None``, где их нет).
@@ -339,22 +399,13 @@ def _evaluate_variant(variant, samples, in_pairs, ndvi, weather, scheme, alpha) 
     чтобы варианты сравнивались на одних и тех же годах. ``all_years`` —
     точность погодной модели на всех годах.
     """
-    def complete(i):
-        return (
-            (variant.ndvi is None or ndvi[i] is not None)
-            and (not variant.weather or weather[i] is not None)
-        )
-
-    features_by_year: dict[int, int] = {}
-    for i, sample in enumerate(samples):
-        if in_pairs[i] and complete(i):
-            features_by_year[sample[1]] = features_by_year.get(sample[1], 0) + 1
+    features_by_year = _complete_pairs_by_year(variant, samples, in_pairs, ndvi, weather)
     out = {
         'name': variant.name, 'label': variant.label,
         'n_features': sum(features_by_year.values()),
         'features_by_year': dict(sorted(features_by_year.items())),
         'feature_names': [], 'model': None, 'trend': None, 'shifted': None,
-        'skill_pct': None, 'per_year': {}, 'all_years': None,
+        'skill_pct': None, 'per_year': {}, 'all_years': None, 'coverage': None,
     }
 
     primary = weather if variant.weather else ndvi
@@ -368,18 +419,20 @@ def _evaluate_variant(variant, samples, in_pairs, ndvi, weather, scheme, alpha) 
     groups = regions if variant.by_region else None
 
     names, X = _features_matrix(primary, rows)
+    X_ndvi = None
     if variant.weather and variant.ndvi is not None:
         ndvi_names, X_ndvi = _features_matrix(ndvi, rows)
         names = names + ndvi_names
-        pred = predict_two_stage(X, X_ndvi, anomaly, years, scheme, alpha, groups=groups)
-    else:
-        pred = predict_out_of_sample(
-            X, anomaly, years, scheme, alpha,
-            groups=groups, fit_intercept=variant.shift_trend,
-        )
+    zone = np.zeros(len(rows), dtype=int)
+    if variant.by_zone:
+        zone = np.array([zones.get(int(region), -1) for region in regions])
+    pred = _predict_by_zone(variant, zone, X, X_ndvi, anomaly, years, groups, scheme, alpha)
     out['feature_names'] = names
     predicted = ~np.isnan(pred)
-    compared = predicted & np.array([in_pairs[i] for i in rows])
+    compared = predicted
+    if any(in_pairs):
+        # Сравнение — на парах с рядом NDVI; если NDVI нет вовсе, на всех.
+        compared = predicted & np.array([in_pairs[i] for i in rows])
     if not compared.any():
         return out
 
@@ -391,6 +444,9 @@ def _evaluate_variant(variant, samples, in_pairs, ndvi, weather, scheme, alpha) 
     for key, forecast in forecasts.items():
         out[key] = error_metrics(forecast[compared], actual[compared])
     out['skill_pct'] = _skill_pct(out['model']['rmse'], out['trend']['rmse'])
+    out['coverage'] = interval_coverage(
+        (actual - forecasts['model'])[compared], trend[compared],
+    )
     for year in sorted(set(years[compared].tolist())):
         mask = compared & (years == year)
         rmse = {key: error_metrics(f[mask], actual[mask])['rmse'] for key, f in forecasts.items()}
@@ -416,6 +472,7 @@ def _evaluate_variant(variant, samples, in_pairs, ndvi, weather, scheme, alpha) 
 
 def _backtest_cutoff(cutoff, samples, in_pairs, series, weather, scheme, alpha, variants) -> dict:
     no_features = [None] * len(samples)
+    zones = climate_zones(weather) if weather else {}
     ndvi_features: dict[Callable, list] = {}
     weather_features = _weather_features(cutoff, samples, weather) if weather else no_features
     results = []
@@ -426,7 +483,7 @@ def _backtest_cutoff(cutoff, samples, in_pairs, series, weather, scheme, alpha, 
                 ndvi_features[variant.ndvi] = _ndvi_features(variant.ndvi, cutoff, samples, series)
             ndvi = ndvi_features[variant.ndvi]
         results.append(_evaluate_variant(
-            variant, samples, in_pairs, ndvi, weather_features, scheme, alpha,
+            variant, samples, in_pairs, ndvi, weather_features, scheme, alpha, zones,
         ))
     return {'cutoff': cutoff, 'n_pairs': int(sum(in_pairs)), 'variants': results}
 

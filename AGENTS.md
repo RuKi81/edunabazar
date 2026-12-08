@@ -14,6 +14,10 @@
   окружение, не код.
 - `--parallel` локально не работает (нет `tblib`); в CI работает.
 - Линтер: `python -m flake8 agrocosmos my_fields legacy` (конфиг `.flake8`).
+  В CI блокируют два шага: `flake8 . --extend-ignore=E1,E2,E3,E501,C901` и сложность не выше 10 для
+  сервисов и вьюх — `flake8 legacy my_fields agrocosmos/views agrocosmos/services enb_django
+  --select=C901 --max-complexity=10 --extend-exclude=legacy/management/commands/import_legacy_dump.py`.
+  Перед пушем запускать оба.
 - Миграции: `python manage.py makemigrations --check --dry-run` — проверяется в CI.
 - Локальная dev-БД отстала по миграциям: проверять на ней отчёты и карты нельзя.
   Страницы проверяются на тестовой БД (`StaticLiveServerTestCase` + Playwright).

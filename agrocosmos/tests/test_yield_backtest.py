@@ -21,11 +21,11 @@ from agrocosmos.models import (
 from agrocosmos.services import yield_backtest
 from agrocosmos.services.yield_backtest import (
     SEASON_END, backtest, causal_trend, cutoff_doy, error_metrics,
-    predict_out_of_sample, predict_trend_shift, predict_two_stage,
-    relative_to_group, run_backtest,
+    interval_coverage, predict_out_of_sample, predict_trend_shift,
+    predict_two_stage, relative_to_group, run_backtest,
 )
 from agrocosmos.services.yield_weather import (
-    FIELDS as WEATHER_FIELDS, ROOT_ZONE, RegionWeather,
+    FIELDS as WEATHER_FIELDS, ROOT_ZONE, RegionWeather, climate_zones,
     compute_weather_features, load_weather, weather_horizon,
 )
 from agrocosmos.services.yield_features import (
@@ -287,7 +287,8 @@ class BacktestTests(SimpleTestCase):
         )
         self.assertEqual(
             [v['name'] for v in self.result['cutoffs'][0]['variants']],
-            ['v1', 'v1_rel', 'asof', 'weather', 'weather_ndvi'],
+            ['v1', 'v1_rel', 'asof', 'weather', 'weather_ndvi',
+             'weather_zones', 'weather_ndvi_zones'],
         )
 
     def test_trend_reference_covers_all_years_with_history(self):
@@ -603,6 +604,100 @@ class BacktestWeatherTests(SimpleTestCase):
         self.assertEqual(weather['all_years']['n'], 12 * 20)
 
 
+class ClimateZonesTests(SimpleTestCase):
+
+    @staticmethod
+    def _region(summer_temp):
+        weather = _flat_weather(date(2019, 1, 1), date(2020, 12, 31))
+        for year in (2019, 2020):
+            _set(weather, 'temp_mean_c', date(year, 5, 1), date(year, 8, 31), summer_temp)
+        return weather
+
+    def test_equal_groups_from_coolest_to_warmest(self):
+        weather = {rid: self._region(temp) for rid, temp in
+                   {1: 22.0, 2: 12.0, 3: 18.0, 4: 14.0, 5: 20.0, 6: 16.0}.items()}
+        self.assertEqual(climate_zones(weather), {2: 0, 4: 0, 6: 1, 3: 1, 5: 2, 1: 2})
+
+    def test_only_summer_months_count(self):
+        cool_summer, warm_summer = self._region(12.0), self._region(20.0)
+        # Тёплая зима субъекта с прохладным летом зону не меняет.
+        _set(cool_summer, 'temp_mean_c', date(2019, 11, 1), date(2020, 3, 31), 30.0)
+        zones = climate_zones({1: cool_summer, 2: warm_summer}, n_zones=2)
+        self.assertEqual(zones, {1: 0, 2: 1})
+
+    def test_region_without_data_has_no_zone(self):
+        empty = self._region(15.0)
+        empty.values['temp_mean_c'][:] = np.nan
+        self.assertEqual(climate_zones({1: self._region(15.0), 2: empty}), {1: 0})
+        self.assertEqual(climate_zones({}), {})
+
+
+class IntervalCoverageTests(SimpleTestCase):
+
+    def test_errors_proportional_to_yield(self):
+        # Ошибка растёт с урожайностью: интервал одной ширины слишком широк
+        # для низкой урожайности и слишком узок для высокой.
+        rng = np.random.default_rng(4)
+        trend = rng.uniform(1.0, 6.0, size=3000)
+        coverage = interval_coverage(rng.normal(size=3000) * 0.15 * trend, trend)
+        low, _, high = coverage['absolute']
+        self.assertGreater(low, 0.9)
+        self.assertLess(high, 0.7)
+        for share in coverage['relative']:
+            self.assertAlmostEqual(share, 0.8, delta=0.04)
+
+    def test_too_few_points(self):
+        self.assertIsNone(interval_coverage(np.ones(10), np.ones(10)))
+
+
+def _synthetic_zones(n_regions=12, seed=8):
+    """Весенние осадки помогают урожаю в прохладных субъектах и вредят в
+    тёплых: общая на всех модель этого не видит."""
+    rng = np.random.default_rng(seed)
+    facts, weather = {}, {}
+    for rid in range(1, n_regions + 1):
+        weather[rid] = _flat_weather()
+        _set(weather[rid], 'temp_mean_c', WEATHER_START, WEATHER_END, 10.0 + rid)
+        effect = 3.0 if rid <= n_regions // 3 * 2 else -3.0
+        facts[rid] = {}
+        for year in range(2000, 2025):
+            wet = rng.uniform(-0.5, 0.5)
+            _set(weather[rid], 'precip_mm', date(year, 4, 1), date(year, 5, 31), 2.0 + 2.0 * wet)
+            facts[rid][year] = 2.0 + 0.1 * rid + 0.05 * (year - 2000) + effect * wet
+    return facts, weather
+
+
+class BacktestZonesTests(SimpleTestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.facts, cls.weather = _synthetic_zones()
+        # NDVI нет вовсе: сравнение идёт на всех годах.
+        cls.result = backtest(cls.facts, {}, cls.weather, cutoffs=('07-01',),
+                              include_season_end=False)
+
+    def test_zone_models_catch_what_pooled_model_misses(self):
+        pooled = _variant(self.result, '07-01', 'weather')
+        zoned = _variant(self.result, '07-01', 'weather_zones')
+        self.assertEqual(zoned['model']['n'], 12 * 20)
+        self.assertLess(zoned['model']['rmse'], 0.75 * pooled['model']['rmse'])
+        self.assertGreater(zoned['skill_pct'], 30.0)
+
+    def test_coverage_is_reported(self):
+        coverage = _variant(self.result, '07-01', 'weather_zones')['coverage']
+        self.assertEqual(sorted(coverage), ['absolute', 'relative'])
+        self.assertEqual(len(coverage['relative']), 3)
+
+    def test_region_without_zone_gets_no_zone_forecast(self):
+        weather = dict(self.weather)
+        blank = _flat_weather()
+        blank.values['temp_mean_c'][:] = np.nan
+        weather[12] = blank
+        result = backtest(self.facts, {}, weather, cutoffs=('07-01',), include_season_end=False)
+        self.assertEqual(_variant(result, '07-01', 'weather_zones')['model']['n'], 11 * 20)
+
+
 def _mpoly():
     return MultiPolygon(Polygon((
         (36.9, 54.9), (37.2, 54.9), (37.2, 55.2), (36.9, 55.2), (36.9, 54.9),
@@ -766,6 +861,12 @@ class BacktestCommandTests(TestCase):
         self.assertIsNone(weather['model'])
         out = self._run()
         self.assertIn('Погода ERA5-Land: 2019-09-01–2020-10-04', out)
+
+    def test_intervals_option(self):
+        self.assertNotIn('факт внутри интервала 80 %', self._run())
+        out = self._run('--intervals')
+        self.assertIn('факт внутри интервала 80 %', out)
+        self.assertIn('в долях тренда', out)
 
     def test_command_options(self):
         out = self._run('--cutoffs', '08-15', '--scheme', 'walk-forward', '--per-year')
