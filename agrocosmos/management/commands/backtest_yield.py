@@ -124,6 +124,7 @@ class Command(BaseCommand):
         self.stdout.write(
             f'  NDVI MODIS: {_span(ndvi_all)}, из них с фактом урожайности: {_span(ndvi_years)}'
         )
+        self.stdout.write(f'  Погода ERA5-Land: {_span(result["weather_days"])}')
         self.stdout.write(
             f'  Схема проверки: {result["scheme"]}; тренд — линейный '
             f'по {result["trend_window"]} годам до прогнозного'
@@ -166,22 +167,23 @@ class Command(BaseCommand):
             if not c['n_pairs']:
                 continue
             self.stdout.write(
-                f'    {"Признаки":<{LABEL_WIDTH}}{"n":>5}  {"модель":>7}  {"тренд":>7}  {"без NDVI":>8}  '
+                f'    {"Признаки":<{LABEL_WIDTH}}{"n":>5}  {"модель":>7}  {"тренд":>7}  {"сдвиг":>8}  '
                 f'{"MAPE модель":>11}  {"MAPE тренд":>10}  {"Выигрыш":>9}'
             )
             for variant in c['variants']:
                 self._print_variant(variant, c['n_pairs'], per_year=per_year)
         self.stdout.write('')
         self.stdout.write(
-            '  «модель», «тренд», «без NDVI» — RMSE в т/га на одних и тех же парах субъект × год. '
-            '«без NDVI» — тренд плюс средняя аномалия обучающих лет; так же сдвигает тренд '
-            'только «v1, как на проде». Выигрыш — на сколько процентов RMSE модели ниже '
-            'RMSE тренда; минус значит, что тренд точнее.'
+            '  «модель», «тренд», «сдвиг» — RMSE в т/га на одних и тех же парах субъект × год. '
+            '«сдвиг» — тренд плюс средняя аномалия обучающих лет; так же сдвигает тренд '
+            'только «NDVI v1, как на проде». Выигрыш — на сколько процентов RMSE модели ниже '
+            'RMSE тренда; минус значит, что тренд точнее. Погодные модели учатся на всех '
+            'годах с фактом, а сравниваются на годах с NDVI.'
         )
 
     def _print_variant(self, variant, n_pairs, *, per_year):
         label = variant['label']
-        model, trend, no_ndvi = variant['model'], variant['trend'], variant['no_ndvi']
+        model, trend, shifted = variant['model'], variant['trend'], variant['shifted']
         if model is None:
             self.stdout.write(
                 f'    {label:<{LABEL_WIDTH}}{"—":>5}  {self._no_model_reason(variant, n_pairs)}'
@@ -190,14 +192,21 @@ class Command(BaseCommand):
             return
         self.stdout.write(
             f'    {label:<{LABEL_WIDTH}}{model["n"]:>5}  {model["rmse"]:>7.3f}  {trend["rmse"]:>7.3f}  '
-            f'{no_ndvi["rmse"]:>8.3f}  {model["mape"]:>9.1f} %  {trend["mape"]:>8.1f} %  '
+            f'{shifted["rmse"]:>8.3f}  {model["mape"]:>9.1f} %  {trend["mape"]:>8.1f} %  '
             f'{_signed_pct(variant["skill_pct"]):>9}'
         )
         self._print_coverage(variant, n_pairs)
+        every = variant['all_years']
+        if every:
+            self.stdout.write(
+                f'      все годы {every["years"][0]}–{every["years"][1]} (n={every["n"]}): '
+                f'модель {every["rmse_model"]:.3f}, тренд {every["rmse_trend"]:.3f}, '
+                f'выигрыш {_signed_pct(every["skill_pct"])}'
+            )
         if per_year:
             for year, m in variant['per_year'].items():
                 self.stdout.write(
                     f'      {year}: n={m["n"]:<{LABEL_WIDTH - 8}}  {m["rmse_model"]:>7.3f}  '
-                    f'{m["rmse_trend"]:>7.3f}  {m["rmse_no_ndvi"]:>8.3f}  '
+                    f'{m["rmse_trend"]:>7.3f}  {m["rmse_shifted"]:>8.3f}  '
                     f'{"":>11}  {"":>10}  {_signed_pct(m["skill_pct"]):>9}'
                 )

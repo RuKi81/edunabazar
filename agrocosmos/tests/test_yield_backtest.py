@@ -15,14 +15,18 @@ from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase
 
 from agrocosmos.models import (
-    CropYieldStat, District, DistrictNdviSeries, Region, YieldCrop,
-    YieldFeatures, YieldForecast, YieldForecastModel,
+    CropYieldStat, District, DistrictNdviSeries, Region, RegionWeatherDaily,
+    YieldCrop, YieldFeatures, YieldForecast, YieldForecastModel,
 )
 from agrocosmos.services import yield_backtest
 from agrocosmos.services.yield_backtest import (
     SEASON_END, backtest, causal_trend, cutoff_doy, error_metrics,
-    predict_out_of_sample, predict_trend_shift, relative_to_group,
-    run_backtest,
+    predict_out_of_sample, predict_trend_shift, predict_two_stage,
+    relative_to_group, run_backtest,
+)
+from agrocosmos.services.yield_weather import (
+    FIELDS as WEATHER_FIELDS, ROOT_ZONE, RegionWeather,
+    compute_weather_features, load_weather, weather_horizon,
 )
 from agrocosmos.services.yield_features import (
     compute_asof_features, compute_features_from_series,
@@ -283,7 +287,7 @@ class BacktestTests(SimpleTestCase):
         )
         self.assertEqual(
             [v['name'] for v in self.result['cutoffs'][0]['variants']],
-            ['v1', 'v1_rel', 'asof'],
+            ['v1', 'v1_rel', 'asof', 'weather', 'weather_ndvi'],
         )
 
     def test_trend_reference_covers_all_years_with_history(self):
@@ -304,7 +308,7 @@ class BacktestTests(SimpleTestCase):
             for v in c['variants']:
                 if v['model'] is not None:
                     self.assertEqual(v['model']['n'], v['trend']['n'])
-                    self.assertEqual(v['model']['n'], v['no_ndvi']['n'])
+                    self.assertEqual(v['model']['n'], v['shifted']['n'])
 
     def test_v1_has_no_features_at_early_cutoffs_on_16_day_series(self):
         # К 1 июня и 1 июля в сезоне меньше 8 закрытых композитов.
@@ -347,7 +351,7 @@ class BacktestTests(SimpleTestCase):
         per_year = _variant(self.result, SEASON_END)['per_year']
         self.assertEqual(sorted(per_year), list(NDVI_YEARS))
         self.assertEqual(per_year[2021]['n'], 12)
-        self.assertIn('rmse_no_ndvi', per_year[2021])
+        self.assertIn('rmse_shifted', per_year[2021])
 
     def test_walk_forward_skips_first_ndvi_year(self):
         result = backtest(self.facts, self.series, scheme='walk-forward')
@@ -390,6 +394,213 @@ class BacktestTests(SimpleTestCase):
         relative = _variant(result, SEASON_END, 'v1_rel')
         self.assertGreater(relative['skill_pct'], 10.0)
         self.assertGreater(relative['skill_pct'], absolute['skill_pct'] + 10.0)
+
+
+WEATHER_START = date(1999, 9, 1)
+WEATHER_END = date(2024, 12, 31)
+FLAT = {
+    'precip_mm': 1.0, 'temp_mean_c': 15.0, 'temp_min_c': 5.0, 'temp_max_c': 25.0,
+    'soil_water_1': 0.25, 'soil_water_2': 0.25, 'soil_water_3': 0.25,
+    'snow_we_mm': 0.0, ROOT_ZONE: 0.25,
+}
+
+
+def _flat_weather(start=WEATHER_START, end=WEATHER_END):
+    """Ровная погода: каждый день одно и то же."""
+    n_days = (end - start).days + 1
+    return RegionWeather(start, {field: np.full(n_days, value) for field, value in FLAT.items()})
+
+
+def _set(weather, field, first, last, value):
+    i = (first - weather.start).days
+    j = (last - weather.start).days + 1
+    weather.values[field][i:j] = value
+
+
+class WeatherFeaturesTests(SimpleTestCase):
+
+    def test_horizon(self):
+        # Прогноз на 1 июня видит погоду по 24 мая (запас 8 суток).
+        self.assertEqual(weather_horizon(2023, cutoff_doy(2023, '06-01')), date(2023, 5, 24))
+        self.assertEqual(weather_horizon(2024, cutoff_doy(2024, '06-01')), date(2024, 5, 24))
+        self.assertEqual(weather_horizon(2023, None), date(2023, 9, 30))
+
+    def test_values_on_august_forecast(self):
+        features = compute_weather_features(_flat_weather(), 2020, date(2020, 7, 24))
+        self.assertEqual(sorted(features), [
+            'w_heat', 'w_precip_cold', 'w_precip_spring', 'w_precip_summer', 'w_snow',
+            'w_soil_recent', 'w_soil_spring', 'w_tmin_may', 'w_tmin_winter', 'w_warmth',
+        ])
+        self.assertAlmostEqual(features['w_precip_cold'], 213.0)    # 1.09.2019–31.03.2020
+        self.assertAlmostEqual(features['w_precip_spring'], 61.0)   # апрель–май
+        self.assertAlmostEqual(features['w_precip_summer'], 54.0)   # 1.06–24.07
+        self.assertAlmostEqual(features['w_warmth'], 115 * 10.0)    # 1.04–24.07, по 10° в день
+        self.assertAlmostEqual(features['w_heat'], 0.0)
+        self.assertAlmostEqual(features['w_tmin_may'], 5.0)
+        self.assertAlmostEqual(features['w_soil_recent'], 0.25)
+
+    def test_windows_reduce_as_named(self):
+        weather = _flat_weather()
+        _set(weather, 'temp_min_c', date(2020, 1, 15), date(2020, 1, 15), -31.0)
+        _set(weather, 'temp_min_c', date(2020, 5, 9), date(2020, 5, 9), -4.0)
+        _set(weather, 'temp_max_c', date(2020, 7, 1), date(2020, 7, 10), 33.0)
+        _set(weather, 'snow_we_mm', date(2019, 12, 1), date(2020, 2, 28), 40.0)
+        _set(weather, ROOT_ZONE, date(2020, 6, 25), date(2020, 7, 24), 0.10)
+        features = compute_weather_features(weather, 2020, date(2020, 7, 24))
+        self.assertAlmostEqual(features['w_tmin_winter'], -31.0)
+        self.assertAlmostEqual(features['w_tmin_may'], -4.0)
+        self.assertAlmostEqual(features['w_heat'], 10 * 5.0)     # 10 суток на 5° выше 28
+        self.assertAlmostEqual(features['w_snow'], 40.0)
+        self.assertAlmostEqual(features['w_soil_recent'], 0.10)
+        self.assertAlmostEqual(features['w_soil_spring'], 0.25)
+
+    def test_feature_set_depends_on_horizon(self):
+        june = compute_weather_features(_flat_weather(), 2020, date(2020, 5, 24))
+        # Летние окна ещё не начались; весенние обрезаны по 24 мая.
+        self.assertNotIn('w_precip_summer', june)
+        self.assertNotIn('w_heat', june)
+        self.assertAlmostEqual(june['w_precip_spring'], 54.0)
+        july = compute_weather_features(_flat_weather(), 2020, date(2020, 6, 23))
+        self.assertAlmostEqual(july['w_precip_summer'], 23.0)
+
+    def test_ignores_weather_after_horizon(self):
+        base = compute_weather_features(_flat_weather(), 2020, date(2020, 5, 24))
+        weather = _flat_weather()
+        for field in FLAT:
+            _set(weather, field, date(2020, 5, 25), WEATHER_END, 99.0)
+        self.assertEqual(compute_weather_features(weather, 2020, date(2020, 5, 24)), base)
+
+    def test_no_features_when_data_is_missing(self):
+        gap = _flat_weather()
+        _set(gap, 'precip_mm', date(2020, 2, 10), date(2020, 2, 10), np.nan)
+        self.assertIsNone(compute_weather_features(gap, 2020, date(2020, 7, 24)))
+        # Ряд начинается позже сентября предыдущего года.
+        late = _flat_weather(start=date(2020, 1, 1))
+        self.assertIsNone(compute_weather_features(late, 2020, date(2020, 7, 24)))
+        self.assertIsNotNone(compute_weather_features(late, 2021, date(2021, 7, 24)))
+
+
+def _synthetic_weather(n_regions=12, seed=3):
+    """Факт = тренд + 3·(отклонение весенних осадков) + 4·(отклонение пика NDVI).
+
+    Факты и погода — за 2000–2024 годы, NDVI — только за 2020–2024.
+    """
+    rng = np.random.default_rng(seed)
+    facts, series, weather = {}, {}, {}
+    for rid in range(1, n_regions + 1):
+        base = 2.0 + 0.1 * rid
+        weather[rid] = _flat_weather()
+        facts[rid] = {}
+        for year in range(2000, 2025):
+            wet = rng.uniform(-0.5, 0.5)
+            _set(weather[rid], 'precip_mm', date(year, 4, 1), date(year, 5, 31), 2.0 + 2.0 * wet)
+            green = 0.0
+            if year in NDVI_YEARS_LONG:
+                green = rng.uniform(-0.15, 0.15)
+                series[(rid, year)] = (MODIS_DOYS, _curve(0.7 + green))
+            facts[rid][year] = base + 0.05 * (year - 2000) + 3.0 * wet + 4.0 * green
+    return facts, series, weather
+
+
+NDVI_YEARS_LONG = range(2020, 2025)
+
+
+class TwoStageTests(SimpleTestCase):
+
+    def test_second_stage_learns_what_first_missed(self):
+        rng = np.random.default_rng(5)
+        years = np.repeat(np.arange(2005, 2025), 12)
+        long_history = rng.normal(size=(240, 1))
+        short_history = rng.normal(size=(240, 1))
+        y = 1.5 * long_history[:, 0] + 0.8 * short_history[:, 0]
+        X_second = np.where(years[:, None] >= 2020, short_history, np.nan)
+
+        pred = predict_two_stage(long_history, X_second, y, years)
+        recent = years >= 2020
+        self.assertTrue(np.isnan(pred[~recent]).all())
+        self.assertFalse(np.isnan(pred[recent]).any())
+        first_only = predict_out_of_sample(long_history, y, years, fit_intercept=False)
+        self.assertLess(_rmse(pred[recent], y[recent]), 0.5 * _rmse(first_only[recent], y[recent]))
+
+    def test_ignores_targets_of_the_test_year(self):
+        rng = np.random.default_rng(6)
+        years = np.repeat(np.arange(2015, 2025), 12)
+        X_first, X_second = rng.normal(size=(120, 2)), rng.normal(size=(120, 2))
+        y = X_first[:, 0] + X_second[:, 1]
+        base = predict_two_stage(X_first, X_second, y, years)
+        changed = y.copy()
+        changed[years == 2024] += 100.0
+        again = predict_two_stage(X_first, X_second, changed, years)
+        np.testing.assert_allclose(again[years == 2024], base[years == 2024])
+
+
+class BacktestWeatherTests(SimpleTestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.facts, cls.series, cls.weather = _synthetic_weather()
+        cls.result = backtest(cls.facts, cls.series, cls.weather)
+
+    def test_weather_model_trains_on_all_years_and_is_compared_on_ndvi_years(self):
+        june = _variant(self.result, '06-01', 'weather')
+        self.assertEqual(sorted(june['per_year']), list(NDVI_YEARS_LONG))
+        self.assertEqual(june['model']['n'], 60)
+        self.assertGreater(june['skill_pct'], 30.0)
+        # Тренду нужно 5 лет до прогнозного: выборки есть с 2005 года.
+        self.assertEqual(june['all_years']['years'], [2005, 2024])
+        self.assertEqual(june['all_years']['n'], 12 * 20)
+        self.assertGreater(june['all_years']['skill_pct'], 30.0)
+        self.assertIn('w_precip_spring', june['feature_names'])
+        self.assertNotIn('w_precip_summer', june['feature_names'])
+
+    def test_weather_forecast_exists_where_ndvi_has_none(self):
+        # К 1 июня признаки NDVI v1 не считаются вовсе, а погодные — есть.
+        self.assertIsNone(_variant(self.result, '06-01', 'v1')['model'])
+        self.assertIsNotNone(_variant(self.result, '06-01', 'weather')['model'])
+
+    def test_weather_plus_ndvi_beats_each_alone(self):
+        both = _variant(self.result, '08-01', 'weather_ndvi')
+        weather = _variant(self.result, '08-01', 'weather')
+        ndvi = _variant(self.result, '08-01', 'asof')
+        self.assertEqual(both['model']['n'], 60)
+        self.assertIsNone(both['all_years'])
+        # Погода объясняет большую часть отклонения, NDVI добавляет остальное.
+        self.assertLess(both['model']['rmse'], 0.9 * weather['model']['rmse'])
+        self.assertLess(both['model']['rmse'], 0.6 * ndvi['model']['rmse'])
+        self.assertTrue({'w_precip_spring', 'ndvi_max'} <= set(both['feature_names']))
+
+    def test_forecast_does_not_see_weather_after_its_date(self):
+        weather = {rid: RegionWeather(w.start, {f: v.copy() for f, v in w.values.items()})
+                   for rid, w in self.weather.items()}
+        rng = np.random.default_rng(9)
+        for w in weather.values():
+            for year in range(2000, 2025):
+                _set(w, 'precip_mm', date(year, 5, 25), date(year, 8, 31), rng.uniform(0, 9))
+        changed = backtest(self.facts, self.series, weather, cutoffs=('06-01',),
+                           include_season_end=False)
+        for name in ('weather', 'weather_ndvi'):
+            self.assertEqual(
+                _variant(changed, '06-01', name)['model'],
+                _variant(self.result, '06-01', name)['model'],
+            )
+
+    def test_without_weather_only_ndvi_variants_are_evaluated(self):
+        result = backtest(self.facts, self.series)
+        for name in ('weather', 'weather_ndvi'):
+            variant = _variant(result, '08-01', name)
+            self.assertEqual(variant['n_features'], 0)
+            self.assertIsNone(variant['model'])
+        self.assertIsNotNone(_variant(result, '08-01', 'asof')['model'])
+
+    def test_regions_without_ndvi_still_train_the_weather_model(self):
+        series = {key: value for key, value in self.series.items() if key[0] <= 6}
+        result = backtest(self.facts, series, self.weather, cutoffs=('06-01',),
+                          include_season_end=False)
+        weather = _variant(result, '06-01', 'weather')
+        self.assertEqual(result['cutoffs'][0]['n_pairs'], 30)
+        self.assertEqual(weather['model']['n'], 30)
+        self.assertEqual(weather['all_years']['n'], 12 * 20)
 
 
 def _mpoly():
@@ -453,6 +664,38 @@ class NdviSeriesLoadingTests(TestCase):
         self.assertIsNone(compute_region_features(self.region, 2021))
 
 
+class WeatherLoadingTests(TestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.region = Region.objects.create(name='Регион П', code='rp', geom=_mpoly())
+        cls.empty = Region.objects.create(name='Регион Без Погоды', code='rn', geom=_mpoly())
+        values = dict(FLAT, soil_water_1=0.1, soil_water_2=0.2, soil_water_3=0.3)
+        del values[ROOT_ZONE]
+        RegionWeatherDaily.objects.bulk_create([
+            RegionWeatherDaily(region=cls.region, day=day, **values)
+            for day in (date(2020, 1, 1), date(2020, 1, 2), date(2020, 1, 4))
+        ])
+
+    def test_fields_exist_in_model(self):
+        model_fields = {field.name for field in RegionWeatherDaily._meta.get_fields()}
+        self.assertLessEqual(set(WEATHER_FIELDS), model_fields)
+
+    def test_daily_arrays_with_gaps_and_root_zone(self):
+        weather = load_weather([self.region.pk, self.empty.pk], date(2019, 12, 31), date(2020, 1, 5))
+        self.assertEqual(list(weather), [self.region.pk])
+        loaded = weather[self.region.pk]
+        self.assertEqual(loaded.start, date(2019, 12, 31))
+        np.testing.assert_array_equal(
+            np.isnan(loaded.values['precip_mm']), [True, False, False, True, False, True],
+        )
+        # Слои 7, 21 и 72 см: (0.1·7 + 0.2·21 + 0.3·72) / 100.
+        self.assertAlmostEqual(loaded.values[ROOT_ZONE][1], 0.265)
+        self.assertIsNotNone(loaded.window('temp_mean_c', date(2020, 1, 1), date(2020, 1, 2)))
+        self.assertIsNone(loaded.window('temp_mean_c', date(2020, 1, 1), date(2020, 1, 4)))
+        self.assertIsNone(loaded.window('temp_mean_c', date(2019, 12, 1), date(2020, 1, 2)))
+
+
 class BacktestCommandTests(TestCase):
 
     @classmethod
@@ -497,13 +740,32 @@ class BacktestCommandTests(TestCase):
         self.assertIn('grains_total', out)
         self.assertIn('NDVI MODIS: 2020–2024, из них с фактом урожайности: 2020–2023', out)
         for label in ('Прогноз на 01.06', 'Прогноз на 01.07', 'Прогноз на 01.08',
-                      'Прогноз на конец сезона', 'v1, как на проде',
-                      'v1, от нормы субъекта', 'на дату, от нормы субъекта'):
+                      'Прогноз на конец сезона', 'NDVI v1, как на проде',
+                      'NDVI v1, от нормы субъекта', 'NDVI на дату, от нормы',
+                      'погода, от нормы', 'погода + NDVI на дату',
+                      'Погода ERA5-Land: нет'):
             self.assertIn(label, out)
         self.assertIn('признаки не считаются', out)
         self.assertFalse(YieldFeatures.objects.exists())
         self.assertFalse(YieldForecast.objects.exists())
         self.assertFalse(YieldForecastModel.objects.exists())
+
+    def test_weather_from_db_reaches_the_backtest(self):
+        region = Region.objects.get(code='r1')
+        days = [date(2019, 9, 1) + timedelta(days=i) for i in range(400)]
+        RegionWeatherDaily.objects.bulk_create([
+            RegionWeatherDaily(region=region, day=day, **{f: FLAT[f] for f in WEATHER_FIELDS})
+            for day in days
+        ])
+        result = run_backtest(YieldCrop.GRAINS_TOTAL)
+        self.assertEqual(result['weather_days'], [days[0], days[-1]])
+        # Погода есть у одного субъекта и за один сезон — признаки считаются,
+        # но для обучения модели этого мало.
+        weather = _variant(result, '08-01', 'weather')
+        self.assertEqual(weather['features_by_year'], {2020: 1})
+        self.assertIsNone(weather['model'])
+        out = self._run()
+        self.assertIn('Погода ERA5-Land: 2019-09-01–2020-10-04', out)
 
     def test_command_options(self):
         out = self._run('--cutoffs', '08-15', '--scheme', 'walk-forward', '--per-year')
