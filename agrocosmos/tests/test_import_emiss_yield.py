@@ -119,6 +119,21 @@ class ImportEmissYieldTests(TestCase):
         self.assertAlmostEqual(rec22.yield_t_per_ha, 3.15)
         self.assertIn('Создано/обновлено в БД: 11', out)
 
+    def test_hidden_values_are_not_imported(self):
+        # ЕМИСС ставит 999999999 там, где Росстат значение не публикует.
+        # Раньше оно уходило в базу как урожайность 99 999 999,9 т/га.
+        df = _emiss_df()
+        df.iat[7, 1] = 999999999
+        df.iat[7, 2] = '999999999,99'
+        out = self._run(df=df)
+        self.assertEqual(
+            sorted(CropYieldStat.objects.filter(region=self.region_a).values_list('year', flat=True)),
+            [2024],
+        )
+        self.assertFalse(CropYieldStat.objects.filter(yield_t_per_ha__gt=100).exists())
+        self.assertIn('Скрыто Росстатом (999999999): 2', out)
+        self.assertIn('Создано/обновлено в БД: 9', out)
+
     def test_matches_parens_and_dash_aliases(self):
         self._run()
         self.assertEqual(

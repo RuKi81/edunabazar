@@ -15,6 +15,8 @@
     - пропускает строки-дубликаты («... (кроме ... автономного округа)»);
     - матчит название субъекта на ``Region.name`` (точное → без скобок →
       без регистра); неудачи логирует, не падает;
+    - пропускает ячейки со значением 999999999 — так ЕМИСС помечает данные,
+      которые Росстат не публикует;
     - конвертирует ц/га → т/га (÷ 10);
     - делает upsert в ``CropYieldStat`` через ``update_or_create`` по
       (region, year, crop, source).
@@ -54,6 +56,11 @@ _TAIL_PARENS_RE = re.compile(r'\s*\([^()]*\)\s*$')
 # Дефисный «двойник»: «Кемеровская область - Кузбасс» → «Кемеровская область».
 # Сохраняем дефис БЕЗ окружающих пробелов («Северная Осетия-Алания» не трогаем).
 _TAIL_DASH_ALIAS_RE = re.compile(r'\s+-\s+\S.*$')
+
+
+# Так ЕМИСС заполняет ячейки, значение которых Росстат не публикует
+# (конфиденциальные данные). Это не урожайность, а отметка «скрыто».
+EMISS_HIDDEN_VALUE = 999_999_999
 
 
 def _normalize_region_name(raw: str) -> str:
@@ -171,6 +178,7 @@ class Command(BaseCommand):
             'records_updated': 0,
             'records_unchanged': 0,
             'cells_empty': 0,
+            'cells_hidden': 0,
         }
 
         # Парсим в память, БД-операции — единой транзакцией.
@@ -300,6 +308,9 @@ class Command(BaseCommand):
             if value is None:
                 stats['cells_empty'] += 1
                 continue
+            if value >= EMISS_HIDDEN_VALUE:
+                stats['cells_hidden'] += 1
+                continue
             # ЕМИСС: ц/га → т/га
             records.append({
                 'region_id': region.id,
@@ -340,6 +351,10 @@ class Command(BaseCommand):
         self.stdout.write(f'  Агрегатов пропущено (РФ/ФО): {stats["aggregates_skipped"]}')
         self.stdout.write(f'  Дубликатов пропущено:        {stats["duplicates_skipped"]}')
         self.stdout.write(f'  Пустых ячеек:                {stats["cells_empty"]}')
+        if stats['cells_hidden']:
+            self.stdout.write(
+                f'  Скрыто Росстатом ({EMISS_HIDDEN_VALUE}): {stats["cells_hidden"]} — не импортируются'
+            )
         self.stdout.write(f'  К сохранению (region, year): {len(to_upsert)}')
 
         if stats['unmatched_regions']:
