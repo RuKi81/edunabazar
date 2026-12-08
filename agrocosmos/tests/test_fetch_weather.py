@@ -493,6 +493,47 @@ class FetchWeatherCommandTests(WeatherDbTestCase):
         ])
         self.assertEqual(self._days(self.ru), self._span(date(2024, 1, 1), 91))
 
+    def test_network_failure_waits_and_retries_without_shrinking(self):
+        # Так упал запрос при загрузке архива на проде: связь пропала на
+        # минуту, а команда приняла это за слишком большой запрос.
+        outage = iter([True, True])
+        message = ("HTTPSConnectionPool(host='oauth2.googleapis.com', port=443): Max retries "
+                   "exceeded with url: /token (... [Errno 101] Network is unreachable)")
+
+        def fetch(plans, date_from, date_to):
+            self.calls.append((date_from, date_to))
+            if next(outage, False):
+                raise GEEError(f'ERA5-Land {date_from}..{date_to}: {message}')
+            return [_row(plan.region_id, date_from + timedelta(days=i))
+                    for i in range((date_to - date_from).days + 1) for plan in plans]
+
+        self.calls = []
+        out = io.StringIO()
+        with (mock.patch(f'{CMD_MODULE}.fetch_daily', side_effect=fetch),
+              mock.patch(f'{CMD_MODULE}.time.sleep') as sleep):
+            call_command('fetch_weather', '--region-id', str(self.ru.pk), '--date-from', '2024-01-01',
+                         '--date-to', '2024-03-31', stdout=out)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertIn('нет связи с Earth Engine, повтор', out.getvalue())
+        self.assertNotIn('сокращаю отрезок', out.getvalue())
+        # Тот же отрезок в 61 сутки повторён, пока связь не вернулась.
+        self.assertEqual(self.calls, [(date(2024, 1, 1), date(2024, 3, 1))] * 3
+                         + [(date(2024, 3, 2), date(2024, 3, 31))])
+        self.assertEqual(self._days(self.ru), self._span(date(2024, 1, 1), 91))
+
+    def test_long_network_outage_stops_command(self):
+        def fetch(plans, date_from, date_to):
+            raise GEEError('ERA5-Land: Max retries exceeded ... Network is unreachable')
+
+        with (mock.patch(f'{CMD_MODULE}.fetch_daily', side_effect=fetch),
+              mock.patch(f'{CMD_MODULE}.time.sleep') as sleep,
+              self.assertRaises(CommandError) as ctx):
+            call_command('fetch_weather', '--date-from', '2024-01-01', '--date-to', '2024-03-31',
+                         stdout=io.StringIO())
+        self.assertIn('Нет связи с Earth Engine', str(ctx.exception))
+        self.assertEqual(sleep.call_count, 10)
+        self.assertFalse(RegionWeatherDaily.objects.exists())
+
     def test_persistent_failure_stops_batch_and_fails_command(self):
         with self.assertRaises(CommandError) as ctx:
             self._run(

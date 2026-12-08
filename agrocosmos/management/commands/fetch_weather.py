@@ -42,6 +42,20 @@ DRY_RUN_DAYS = 10
 # обрывается раньше, его загрузка ещё идёт или прервана, и ежедневный cron
 # не должен запускать вторую многочасовую загрузку рядом с первой.
 MAX_TOP_UP_DAYS = 60
+# Сбой связи с Earth Engine: столько раз подряд ждём и повторяем запрос.
+NETWORK_RETRIES = 10
+NETWORK_RETRY_WAIT_SEC = 60
+_NETWORK_ERROR_MARKERS = (
+    'httpsconnectionpool', 'httpconnectionpool', 'max retries exceeded',
+    'network is unreachable', 'name resolution', 'connection aborted',
+    'connection reset', 'connection refused', 'remotedisconnected',
+    'read timed out', 'connecttimeout',
+)
+
+
+def _is_network_error(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return any(marker in message for marker in _NETWORK_ERROR_MARKERS)
 
 
 def _iso_date(value: str) -> date:
@@ -105,8 +119,13 @@ class Command(BaseCommand):
 
         stats = {'rows': 0, 'requests': 0, 'by_area': {}, 'loaded': set(), 'failed': {}}
         for start in sorted(by_start):
+            started = time.monotonic()
             plans = region_plans(Region.objects.filter(pk__in=by_start[start]))
             batches = plan_batches(plans)
+            self.stdout.write(
+                f'  Территории подготовлены за {time.monotonic() - started:.0f} с '
+                '(площадь пашни по районам, границы)'
+            )
             for number, batch in enumerate(batches, 1):
                 self.stdout.write(
                     f'  Пачка {number}/{len(batches)} с {start}: субъектов {len(batch)}, '
@@ -185,6 +204,7 @@ class Command(BaseCommand):
         names = {plan.region_id: plan.name for plan in batch}
         days = MAX_CHUNK_DAYS
         cursor = start
+        network_failures = 0
         while cursor <= date_to:
             chunk_to = min(cursor + timedelta(days=days - 1), date_to)
             started = time.monotonic()
@@ -192,6 +212,20 @@ class Command(BaseCommand):
             try:
                 rows = fetch_daily(batch, cursor, chunk_to)
             except GEEError as exc:
+                if _is_network_error(exc):
+                    # Сбой связи — не повод сокращать отрезок: ждём и повторяем.
+                    network_failures += 1
+                    if network_failures > NETWORK_RETRIES:
+                        raise CommandError(
+                            f'Нет связи с Earth Engine ({exc}). '
+                            'Повторный запуск продолжит с места остановки.'
+                        ) from exc
+                    self.stdout.write(self.style.WARNING(
+                        f'    {cursor}..{chunk_to}: нет связи с Earth Engine, повтор через '
+                        f'{NETWORK_RETRY_WAIT_SEC} с ({network_failures}/{NETWORK_RETRIES})'
+                    ))
+                    time.sleep(NETWORK_RETRY_WAIT_SEC)
+                    continue
                 if days <= MIN_CHUNK_DAYS:
                     self.stderr.write(self.style.ERROR(f'    {cursor}..{chunk_to}: {exc}'))
                     stats['failed'].update(names)
@@ -202,6 +236,7 @@ class Command(BaseCommand):
                     f'сокращаю отрезок до {days} суток ({exc})'
                 ))
                 continue
+            network_failures = 0
             if not rows:
                 # Дальше данных в ERA5-Land пока нет.
                 self.stdout.write(f'    {cursor}..{chunk_to}: данных ещё нет')
