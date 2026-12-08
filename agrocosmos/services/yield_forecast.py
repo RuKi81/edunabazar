@@ -114,15 +114,9 @@ def _skill(pred, anomaly, actual, trend) -> Optional[dict]:
     }
 
 
-def build_forecast(
-    facts: dict[int, dict[int, float]], series: dict, weather: dict,
-    year: int, forecast_date: _dt.date, trend_window: int = TREND_WINDOW,
-) -> ForecastRun:
-    """Прогноз урожая ``year`` по данным, доступным на ``forecast_date``.
-
-    Факты за ``year`` и более поздние годы не используются, даже если есть.
-    """
-    cutoff = forecast_cutoff(year, forecast_date)
+def _samples(facts, year: int, trend_window: int) -> tuple[list, list]:
+    """Выборки ``(субъект, год, факт, тренд)``: история (годы до ``year``)
+    и прогнозный год (факт неизвестен — ноль)."""
     history = [
         (region_id, y, actual, trend)
         for region_id, by_year in facts.items()
@@ -134,106 +128,139 @@ def build_forecast(
         for region_id, by_year in sorted(facts.items())
         if (trend := causal_trend(by_year, year, trend_window)) is not None
     ]
-    rows = history + targets
-    n_history = len(history)
-    regions, years, actual, trend = (
-        (np.array(column) for column in zip(*rows)) if rows else (np.array([]),) * 4
-    )
-    anomaly = actual - trend
-    is_history = np.arange(len(rows)) < n_history
-    past = (regions[is_history], years[is_history], anomaly[is_history],
-            actual[is_history], trend[is_history])
+    return history, targets
 
-    weather_features = ndvi_features = [None] * len(rows)
-    if cutoff is not None:
-        weather_features = [
-            compute_weather_features(weather[r], y, weather_horizon(y, cutoff_doy(y, cutoff)))
-            if r in weather else None
-            for r, y, _, _ in rows
-        ]
-        if cutoff == SEASON_END or forecast_date >= _dt.date(year, *NDVI_FROM):
-            ndvi_features = [_ndvi_asof(series, r, y, cutoff_doy(y, cutoff)) for r, y, _, _ in rows]
-    weather_names, X_weather = _matrix(weather_features)
-    ndvi_names, X_ndvi = _matrix(ndvi_features)
 
-    # ── Точность кандидатов на истории ───────────────────────────────
-    candidates: dict[str, dict] = {}
-    if weather_names and n_history:
-        pred = predict_out_of_sample(
-            X_weather[is_history], past[2], past[1], groups=past[0], fit_intercept=False,
-        )
-        candidates[WEATHER] = _skill(pred, past[2], past[3], past[4])
-        if ndvi_names:
-            pred = predict_two_stage(
-                X_weather[is_history], X_ndvi[is_history], past[2], past[1], groups=past[0],
-            )
-            candidates[WEATHER_NDVI] = _skill(pred, past[2], past[3], past[4])
-    candidates = {name: c for name, c in candidates.items() if c is not None}
-    method = next(
+def _features(rows, cutoff, with_ndvi: bool, series, weather) -> tuple[list, list]:
+    """Погодные признаки и признаки NDVI по выборкам на дату ``cutoff``."""
+    none = [None] * len(rows)
+    if cutoff is None:
+        return none, none
+    weather_features = [
+        compute_weather_features(weather[r], y, weather_horizon(y, cutoff_doy(y, cutoff)))
+        if r in weather else None
+        for r, y, _, _ in rows
+    ]
+    if not with_ndvi:
+        return weather_features, none
+    return weather_features, [_ndvi_asof(series, r, y, cutoff_doy(y, cutoff)) for r, y, _, _ in rows]
+
+
+def _evaluate_candidates(X_weather, X_ndvi, regions, years, anomaly, actual, trend) -> dict:
+    """Точность моделей на истории — на годах, которых модель не видела."""
+    candidates = {}
+    if X_weather.shape[1] and len(years):
+        pred = predict_out_of_sample(X_weather, anomaly, years, groups=regions, fit_intercept=False)
+        candidates[WEATHER] = _skill(pred, anomaly, actual, trend)
+        if X_ndvi.shape[1]:
+            pred = predict_two_stage(X_weather, X_ndvi, anomaly, years, groups=regions)
+            candidates[WEATHER_NDVI] = _skill(pred, anomaly, actual, trend)
+    return {name: c for name, c in candidates.items() if c is not None}
+
+
+def _choose(candidates: dict) -> str:
+    """Первая из моделей, которая на истории точнее тренда; иначе тренд."""
+    return next(
         (name for name in (WEATHER_NDVI, WEATHER)
          if name in candidates and candidates[name]['skill_pct'] >= MIN_SKILL_PCT),
         TREND,
     )
 
-    # ── Модель на всей истории → поправка для прогнозного года ───────
-    correction = np.zeros(len(rows))
-    completeness = np.ones(len(rows))
-    stages: list[dict] = []
-    names: list[str] = []
-    fitted = np.zeros(len(rows))
-    first = params = None
-    if method != TREND:
-        first, params = fold_fit(X_weather, anomaly, years, is_history, groups=regions)
-        if params is None:
-            method = TREND
-    if method != TREND:
-        stages.append({'features': weather_names, **params})
-        names = list(weather_names)
-        correction = np.nan_to_num(first)
-        fitted = correction.copy()
-        completeness = np.where(np.isnan(first), 0.0, 1.0)
-        if method == WEATHER_NDVI:
-            has_first = ~np.isnan(first)
-            residual = np.where(has_first, anomaly - first, 0.0)
-            has_ndvi = ~np.isnan(X_ndvi).any(axis=1)
-            second, params = fold_fit(
-                X_ndvi, residual, years, is_history & has_first & has_ndvi, groups=regions,
-            )
-            if params is not None:
-                stages.append({'features': ndvi_names, **params})
-                names += ndvi_names
-                # Субъект без NDVI в этом году получает прогноз по одной погоде.
-                correction = correction + np.nan_to_num(second)
-                share = len(weather_names) / (len(weather_names) + len(ndvi_names))
-                completeness = np.where(np.isnan(second), completeness * share, completeness)
 
-    # ── Интервал и метрики ───────────────────────────────────────────
-    chosen = candidates.get(method)
-    residuals = chosen['residuals'] if chosen else past[2]
-    if len(residuals) >= 2:
-        q_low, q_high = np.quantile(residuals, [0.10, 0.90])
-    else:
-        q_low = q_high = 0.0
+def _fit(method, weather, ndvi, regions, years, anomaly, is_history):
+    """Модель на всей истории → поправка к тренду для всех выборок.
+
+    ``weather`` и ``ndvi`` — пары ``(имена признаков, матрица)``. Возвращает
+    ``(метод, поправка, полнота признаков, параметры ступеней)``; метод
+    становится ``TREND``, если модель построить не удалось.
+    """
+    n = len(years)
+    correction, completeness, stages = np.zeros(n), np.ones(n), []
+    if method == TREND:
+        return TREND, correction, completeness, stages
+    first, params = fold_fit(weather[1], anomaly, years, is_history, groups=regions)
+    if params is None:
+        return TREND, correction, completeness, stages
+    stages.append({'features': weather[0], **params})
+    correction = np.nan_to_num(first)
+    completeness = np.where(np.isnan(first), 0.0, 1.0)
+    if method != WEATHER_NDVI:
+        return method, correction, completeness, stages
+
+    has_first = ~np.isnan(first)
+    has_ndvi = ~np.isnan(ndvi[1]).any(axis=1)
+    second, params = fold_fit(
+        ndvi[1], np.where(has_first, anomaly - first, 0.0), years,
+        is_history & has_first & has_ndvi, groups=regions,
+    )
+    if params is not None:
+        stages.append({'features': ndvi[0], **params})
+        # Субъект без NDVI в этом году получает прогноз по одной погоде.
+        correction = correction + np.nan_to_num(second)
+        share = len(weather[0]) / (len(weather[0]) + len(ndvi[0]))
+        completeness = np.where(np.isnan(second), completeness * share, completeness)
+    return method, correction, completeness, stages
+
+
+def _metrics(method, chosen, years, anomaly, actual, fitted) -> tuple[dict, np.ndarray]:
+    """Метрики модели и остатки для интервала (по истории)."""
+    residuals = chosen['residuals'] if chosen else anomaly
     rmse = float(np.sqrt(np.mean(residuals ** 2))) if len(residuals) else 0.0
-    spread = float(np.sum((past[2] - past[2].mean()) ** 2)) if n_history else 0.0
-    train_error = float(np.sum((past[2] - fitted[is_history]) ** 2)) if n_history else 0.0
-    mean_actual = chosen['mean_actual'] if chosen else (float(past[3].mean()) if n_history else 0.0)
-    metrics = {
+    spread = float(np.sum((anomaly - anomaly.mean()) ** 2)) if len(anomaly) else 0.0
+    mean_actual = chosen['mean_actual'] if chosen else (float(actual.mean()) if len(actual) else 0.0)
+    explained = method != TREND and spread > 0
+    return {
         'rmse_cv': rmse,
         # Доля разброса отклонений от тренда, объяснённая моделью на годах,
         # которых она не видела; у прогноза по тренду — ноль.
         'r2_cv': 1.0 - float(np.sum(residuals ** 2)) / chosen['spread']
         if chosen and chosen['spread'] > 0 else 0.0,
-        'r2_train': 1.0 - train_error / spread if spread > 0 and method != TREND else 0.0,
+        'r2_train': 1.0 - float(np.sum((anomaly - fitted) ** 2)) / spread if explained else 0.0,
         'rmse_pct': rmse / mean_actual * 100.0 if mean_actual > 0 else 0.0,
-        'n_samples': n_history,
-        'train_years': sorted({int(y) for y in past[1]}),
-    }
+        'n_samples': len(anomaly),
+        'train_years': sorted({int(y) for y in years}),
+    }, residuals
+
+
+def build_forecast(
+    facts: dict[int, dict[int, float]], series: dict, weather: dict,
+    year: int, forecast_date: _dt.date, trend_window: int = TREND_WINDOW,
+) -> ForecastRun:
+    """Прогноз урожая ``year`` по данным, доступным на ``forecast_date``.
+
+    Факты за ``year`` и более поздние годы не используются, даже если есть.
+    """
+    cutoff = forecast_cutoff(year, forecast_date)
+    history, targets = _samples(facts, year, trend_window)
+    rows = history + targets
+    regions, years, actual, trend = (
+        (np.array(column) for column in zip(*rows)) if rows else (np.array([]),) * 4
+    )
+    anomaly = actual - trend
+    past = np.arange(len(rows)) < len(history)
+
+    with_ndvi = cutoff == SEASON_END or forecast_date >= _dt.date(year, *NDVI_FROM)
+    weather_features, ndvi_features = _features(rows, cutoff, with_ndvi, series, weather)
+    weather_matrix, ndvi_matrix = _matrix(weather_features), _matrix(ndvi_features)
+
+    candidates = _evaluate_candidates(
+        weather_matrix[1][past], ndvi_matrix[1][past],
+        regions[past], years[past], anomaly[past], actual[past], trend[past],
+    )
+    method, correction, completeness, stages = _fit(
+        _choose(candidates), weather_matrix, ndvi_matrix, regions, years, anomaly, past,
+    )
+    metrics, residuals = _metrics(
+        method, candidates.get(method), years[past], anomaly[past], actual[past], correction[past],
+    )
+    q_low, q_high = np.quantile(residuals, [0.10, 0.90]) if len(residuals) >= 2 else (0.0, 0.0)
 
     forecasts = []
-    for i in range(n_history, len(rows)):
+    for i in range(len(history), len(rows)):
         value = max(float(trend[i] + correction[i]), 0.0)
-        used = dict(weather_features[i] or {}) if method != TREND else {}
+        used = {}
+        if method != TREND:
+            used.update(weather_features[i] or {})
         if method == WEATHER_NDVI:
             used.update(ndvi_features[i] or {})
         forecasts.append(RegionForecast(
@@ -249,7 +276,8 @@ def build_forecast(
             for name, c in candidates.items()
         },
         forecasts=forecasts, metrics=metrics, residuals=[float(r) for r in residuals],
-        feature_names=names, stages=stages,
+        feature_names=[name for stage in stages for name in stage['features']],
+        stages=stages,
     )
 
 
