@@ -106,10 +106,11 @@ class Command(BaseCommand):
         if run.forecasts:
             values = [f.forecast for f in run.forecasts]
             trends = [f.trend for f in run.forecasts]
-            width = run.forecasts[0].ci_upper - run.forecasts[0].ci_lower
+            widths = [f.ci_upper - f.ci_lower for f in run.forecasts]
             self.stdout.write(
                 f'  Субъектов: {len(values)}; прогноз в среднем {sum(values) / len(values):.2f} т/га '
-                f'(тренд {sum(trends) / len(trends):.2f}); ширина интервала 80 % — {width:.2f} т/га'
+                f'(тренд {sum(trends) / len(trends):.2f}); ширина интервала 80 % — '
+                f'от {min(widths):.2f} до {max(widths):.2f} т/га по группам урожайности'
             )
 
     @staticmethod

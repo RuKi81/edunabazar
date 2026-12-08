@@ -41,6 +41,8 @@ SEASON_END_FROM = (10, 1)
 MIN_SKILL_PCT = 2.0
 # Меньше остатков — интервал берётся по ошибкам тренда.
 MIN_CI_RESIDUALS = 30
+# Интервал считается отдельно по группам субъектов с близкой урожайностью.
+N_INTERVAL_GROUPS = 3
 
 TREND, WEATHER, WEATHER_NDVI = 'trend', 'weather', 'weather_ndvi'
 MODEL_VERSIONS = {TREND: 'trend_v1', WEATHER: 'weather_v1', WEATHER_NDVI: 'weather_ndvi_v1'}
@@ -109,6 +111,7 @@ def _skill(pred, anomaly, actual, trend) -> Optional[dict]:
         'n': model['n'], 'rmse_model': model['rmse'], 'rmse_trend': by_trend['rmse'],
         'skill_pct': (1.0 - model['rmse'] / by_trend['rmse']) * 100.0 if by_trend['rmse'] > 0 else 0.0,
         'residuals': (anomaly - pred)[ok],
+        'levels': trend[ok],
         'mean_actual': float(actual[ok].mean()),
         'spread': float(np.sum((anomaly[ok] - anomaly[ok].mean()) ** 2)),
     }
@@ -222,6 +225,31 @@ def _metrics(method, chosen, years, anomaly, actual, fitted) -> tuple[dict, np.n
     }, residuals
 
 
+def interval_bounds(residuals, levels, target_levels) -> tuple[np.ndarray, np.ndarray]:
+    """Сдвиги границ интервала 80 % для прогнозов с трендом ``target_levels``.
+
+    Ошибка растёт с урожайностью, но медленнее её самой: интервал одной
+    ширины узок для урожайных субъектов, а интервал в долях тренда — для
+    малоурожайных (проверено в бэктесте). Поэтому 10-й и 90-й процентили
+    ошибок берутся по трети выборок с близким уровнем тренда
+    (``residuals`` и ``levels`` — ошибки модели на истории и тренд тех же
+    выборок). Если ошибок мало — по всем сразу.
+    """
+    low, high = np.zeros(len(target_levels)), np.zeros(len(target_levels))
+    if len(residuals) < 2:
+        return low, high
+    low[:], high[:] = np.quantile(residuals, [0.10, 0.90])
+    if len(residuals) < MIN_CI_RESIDUALS * N_INTERVAL_GROUPS:
+        return low, high
+    edges = np.quantile(levels, [k / N_INTERVAL_GROUPS for k in range(1, N_INTERVAL_GROUPS)])
+    group, target_group = np.digitize(levels, edges), np.digitize(target_levels, edges)
+    for k in range(N_INTERVAL_GROUPS):
+        errors = residuals[group == k]
+        if len(errors) >= MIN_CI_RESIDUALS:
+            low[target_group == k], high[target_group == k] = np.quantile(errors, [0.10, 0.90])
+    return low, high
+
+
 def build_forecast(
     facts: dict[int, dict[int, float]], series: dict, weather: dict,
     year: int, forecast_date: _dt.date, trend_window: int = TREND_WINDOW,
@@ -253,10 +281,14 @@ def build_forecast(
     metrics, residuals = _metrics(
         method, candidates.get(method), years[past], anomaly[past], actual[past], correction[past],
     )
-    q_low, q_high = np.quantile(residuals, [0.10, 0.90]) if len(residuals) >= 2 else (0.0, 0.0)
+    chosen = candidates.get(method)
+    low, high = interval_bounds(
+        residuals, chosen['levels'] if chosen else trend[past], trend[~past],
+    )
 
     forecasts = []
     for i in range(len(history), len(rows)):
+        q_low, q_high = low[i - len(history)], high[i - len(history)]
         value = max(float(trend[i] + correction[i]), 0.0)
         used = {}
         if method != TREND:

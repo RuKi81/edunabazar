@@ -21,6 +21,7 @@ from agrocosmos.models import (
 from agrocosmos.services.yield_backtest import SEASON_END
 from agrocosmos.services.yield_forecast import (
     TREND, WEATHER, WEATHER_NDVI, build_forecast, forecast_cutoff,
+    interval_bounds,
 )
 from agrocosmos.tests.test_yield_backtest import (
     FLAT, WEATHER_END, WEATHER_START, _flat_weather, _set, _synthetic_weather,
@@ -95,6 +96,28 @@ class BuildForecastTests(SimpleTestCase):
         early, july = self._run(date(YEAR, 5, 20)), self._run(date(YEAR, 7, 1))
         width = [run.forecasts[0].ci_upper - run.forecasts[0].ci_lower for run in (early, july)]
         self.assertLess(width[1], 0.8 * width[0])
+
+    def test_interval_by_yield_group(self):
+        # Ошибка пропорциональна урожайности: у урожайных субъектов
+        # интервал шире, и в каждой группе в него попадает около 80 % ошибок.
+        rng = np.random.default_rng(12)
+        levels = rng.uniform(1.0, 6.0, size=3000)
+        residuals = rng.normal(size=3000) * 0.15 * levels
+        low, high = interval_bounds(residuals, levels, np.array([1.2, 3.5, 5.8]))
+        widths = high - low
+        self.assertLess(widths[0], widths[1])
+        self.assertLess(widths[1], widths[2])
+        for k, (lo, hi) in enumerate(zip(low, high)):
+            group = np.digitize(levels, np.quantile(levels, [1 / 3, 2 / 3])) == k
+            inside = (residuals[group] >= lo) & (residuals[group] <= hi)
+            self.assertAlmostEqual(inside.mean(), 0.8, delta=0.01)
+
+    def test_interval_with_few_errors_is_common_for_all(self):
+        low, high = interval_bounds(np.linspace(-1, 1, 40), np.linspace(1, 5, 40), np.array([1.0, 5.0]))
+        self.assertEqual(low[0], low[1])
+        self.assertEqual(high[0], high[1])
+        low, high = interval_bounds(np.array([0.5]), np.array([2.0]), np.array([2.0]))
+        self.assertEqual((low[0], high[0]), (0.0, 0.0))
 
     def test_august_forecast_adds_ndvi(self):
         run = self._run(date(YEAR, 8, 15))
