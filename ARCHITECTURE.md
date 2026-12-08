@@ -770,6 +770,7 @@ Scope по умолчанию ограничен районами, на кото
 |---|---|---|
 | `07:00 / 04:00` | `fetch_news --count 3` | RSS → GigaChat рерайт в `News` |
 | `07:30 / 04:30` | `fetch_weather` | Догрузка суточной погоды ERA5-Land в `RegionWeatherDaily` |
+| `пн 08:30 / 05:30, июнь–октябрь` | `forecast_yield` | Прогноз урожайности субъектов на дату (тренд, погода, NDVI) в `YieldForecast` |
 | `09:00 / 06:00` | `check_monitoring` | Запуск MODIS-пайплайнов по `MonitoringTask` |
 | `10:00 / 07:00` | `check_raster_monitoring` | S2 + L8 оперативный NDVI |
 | `11:00 / 08:00` | `detect_district_ndvi_alerts` | District-level MODIS-алерты по подписанным районам, email подписчикам |

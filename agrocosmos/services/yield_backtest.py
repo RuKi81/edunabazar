@@ -209,6 +209,16 @@ def _fold_predict(X, y, years, train, alpha, groups, fit_intercept) -> np.ndarra
     ``NaN`` там, где прогноза нет: у строки нет признаков или нормы группы,
     либо обучающих строк слишком мало.
     """
+    return fold_fit(X, y, years, train, alpha, groups, fit_intercept)[0]
+
+
+def fold_fit(X, y, years, train, alpha=None, groups=None, fit_intercept=False):
+    """Как ``_fold_predict``, но вместе с параметрами модели.
+
+    Возвращает ``(прогноз, параметры)``; параметры — ``None``, если модель
+    не построена, иначе ``alpha``, коэффициенты на стандартизованных
+    признаках, средние и разбросы признаков.
+    """
     usable = ~np.isnan(X).any(axis=1)
     if groups is not None:
         X = relative_to_group(X, groups, train & usable)
@@ -216,10 +226,17 @@ def _fold_predict(X, y, years, train, alpha, groups, fit_intercept) -> np.ndarra
     fit = train & usable
     pred = np.full(len(y), np.nan)
     if fit.sum() < MIN_TRAIN_SAMPLES:
-        return pred
+        return pred, None
     a = alpha if alpha is not None else _select_alpha(X[fit], y[fit], years[fit], fit_intercept)
-    pred[usable] = _fit_predict(X[fit], y[fit], X[usable], a, fit_intercept)
-    return pred
+    mean, std = fit_scaler(X[fit])
+    beta, intercept = fit_ridge(apply_scaler(X[fit], mean, std), y[fit], alpha=a)
+    if not fit_intercept:
+        intercept = 0.0
+    pred[usable] = predict_anomaly(X[usable], mean, std, beta, intercept)
+    return pred, {
+        'alpha': float(a), 'coef': beta.tolist(), 'means': mean.tolist(),
+        'stds': std.tolist(), 'intercept': float(intercept), 'n_train': int(fit.sum()),
+    }
 
 
 def predict_two_stage(

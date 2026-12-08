@@ -1,0 +1,269 @@
+"""Тесты боевого прогноза урожайности на дату: ``services/yield_forecast.py``
+и команда ``forecast_yield``.
+
+Данные синтетические, те же, что в тестах бэктеста: факт = тренд +
+вклад весенних осадков + вклад NDVI. Проверяется выбор модели по дате и по
+точности на истории, отсутствие заглядывания в будущее и сохранение
+прогнозов для слоя на карте.
+"""
+import io
+from datetime import date
+from unittest.mock import patch
+
+import numpy as np
+from django.contrib.gis.geos import MultiPolygon, Polygon
+from django.core.management import call_command
+from django.test import SimpleTestCase, TestCase
+
+from agrocosmos.models import (
+    Region, YieldCrop, YieldForecast, YieldForecastModel,
+)
+from agrocosmos.services.yield_backtest import SEASON_END
+from agrocosmos.services.yield_forecast import (
+    TREND, WEATHER, WEATHER_NDVI, build_forecast, forecast_cutoff,
+)
+from agrocosmos.tests.test_yield_backtest import (
+    FLAT, WEATHER_END, WEATHER_START, _flat_weather, _set, _synthetic_weather,
+)
+
+CMD_MODULE = 'agrocosmos.management.commands.forecast_yield'
+YEAR = 2024
+
+
+def _rmse(values, truth):
+    return float(np.sqrt(np.mean((np.array(values) - np.array(truth)) ** 2)))
+
+
+class ForecastCutoffTests(SimpleTestCase):
+
+    def test_by_date(self):
+        self.assertIsNone(forecast_cutoff(2026, date(2026, 5, 31)))
+        self.assertEqual(forecast_cutoff(2026, date(2026, 6, 1)), '06-01')
+        self.assertEqual(forecast_cutoff(2026, date(2026, 9, 30)), '09-30')
+        self.assertEqual(forecast_cutoff(2026, date(2026, 10, 1)), SEASON_END)
+        # Прошлый сезон, по которому ещё нет факта, — итог сезона.
+        self.assertEqual(forecast_cutoff(2025, date(2026, 12, 8)), SEASON_END)
+        self.assertIsNone(forecast_cutoff(2027, date(2026, 12, 8)))
+
+
+class BuildForecastTests(SimpleTestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        full, cls.series, cls.weather = _synthetic_weather()
+        cls.truth = {rid: by_year[YEAR] for rid, by_year in full.items()}
+        cls.facts = {rid: {y: v for y, v in by_year.items() if y < YEAR}
+                     for rid, by_year in full.items()}
+        cls.full = full
+
+    def _run(self, forecast_date, **overrides):
+        data = dict(facts=self.facts, series=self.series, weather=self.weather)
+        data.update(overrides)
+        return build_forecast(data['facts'], data['series'], data['weather'], YEAR, forecast_date)
+
+    def _errors(self, run):
+        truth = [self.truth[f.region_id] for f in run.forecasts]
+        return (_rmse([f.forecast for f in run.forecasts], truth),
+                _rmse([f.trend for f in run.forecasts], truth))
+
+    def test_before_june_forecast_is_trend(self):
+        run = self._run(date(YEAR, 5, 20))
+        self.assertEqual((run.method, run.cutoff, run.candidates), (TREND, None, {}))
+        self.assertEqual(len(run.forecasts), 12)
+        for f in run.forecasts:
+            self.assertEqual(f.forecast, f.trend)
+            self.assertEqual(f.features, {})
+            self.assertLess(f.ci_lower, f.forecast)
+            self.assertGreater(f.ci_upper, f.forecast)
+
+    def test_july_forecast_uses_weather(self):
+        run = self._run(date(YEAR, 7, 1))
+        self.assertEqual((run.method, run.cutoff), (WEATHER, '07-01'))
+        self.assertEqual(list(run.candidates), [WEATHER])
+        self.assertGreater(run.candidates[WEATHER]['skill_pct'], 30.0)
+        # Один год и 12 субъектов: часть ошибки — общая ошибка тренда,
+        # которую погода не исправляет.
+        model_error, trend_error = self._errors(run)
+        self.assertLess(model_error, 0.9 * trend_error)
+        self.assertIn('w_precip_spring', run.feature_names)
+        self.assertIn('w_precip_spring', run.forecasts[0].features)
+        self.assertEqual(run.metrics['train_years'], list(range(2005, YEAR)))
+        self.assertGreater(run.metrics['r2_cv'], 0.3)
+
+    def test_interval_is_narrower_with_model_than_with_trend(self):
+        early, july = self._run(date(YEAR, 5, 20)), self._run(date(YEAR, 7, 1))
+        width = [run.forecasts[0].ci_upper - run.forecasts[0].ci_lower for run in (early, july)]
+        self.assertLess(width[1], 0.8 * width[0])
+
+    def test_august_forecast_adds_ndvi(self):
+        run = self._run(date(YEAR, 8, 15))
+        self.assertEqual(run.method, WEATHER_NDVI)
+        self.assertEqual(set(run.candidates), {WEATHER, WEATHER_NDVI})
+        self.assertTrue({'w_precip_spring', 'ndvi_max'} <= set(run.feature_names))
+        self.assertEqual(len(run.stages), 2)
+        model_error, trend_error = self._errors(run)
+        self.assertLess(model_error, 0.7 * trend_error)
+
+    def test_region_without_ndvi_gets_weather_only_forecast(self):
+        series = {key: value for key, value in self.series.items() if key != (1, YEAR)}
+        run = self._run(date(YEAR, 8, 15), series=series)
+        by_region = {f.region_id: f for f in run.forecasts}
+        self.assertLess(by_region[1].completeness, 1.0)
+        self.assertNotIn('ndvi_max', by_region[1].features)
+        self.assertEqual(by_region[2].completeness, 1.0)
+        self.assertNotEqual(by_region[1].forecast, by_region[1].trend)
+
+    def test_season_end_for_past_year(self):
+        run = self._run(date(YEAR + 1, 2, 1))
+        self.assertEqual(run.cutoff, SEASON_END)
+        self.assertEqual(run.method, WEATHER_NDVI)
+
+    def test_falls_back_to_trend_when_model_does_not_beat_it(self):
+        # Урожайность от погоды не зависит: модель на истории не лучше тренда.
+        rng = np.random.default_rng(11)
+        facts = {
+            rid: {y: 2.0 + 0.05 * (y - 2000) + rng.normal(scale=0.3) for y in range(2000, YEAR)}
+            for rid in self.facts
+        }
+        run = self._run(date(YEAR, 7, 1), facts=facts)
+        self.assertEqual(run.method, TREND)
+        self.assertLess(run.candidates[WEATHER]['skill_pct'], 2.0)
+        for f in run.forecasts:
+            self.assertEqual(f.forecast, f.trend)
+
+    def test_ignores_facts_of_forecast_year_and_weather_after_date(self):
+        base = self._run(date(YEAR, 7, 1))
+        weather = {rid: _flat_weather() for rid in self.weather}
+        for rid, w in weather.items():
+            for name, values in self.weather[rid].values.items():
+                w.values[name][:] = values
+            _set(w, 'precip_mm', date(YEAR, 6, 24), WEATHER_END, 50.0)
+        again = self._run(date(YEAR, 7, 1), facts=self.full, weather=weather)
+        self.assertEqual([f.forecast for f in again.forecasts], [f.forecast for f in base.forecasts])
+
+    def test_forecast_is_never_negative(self):
+        facts = {rid: {y: 0.05 for y in by_year} for rid, by_year in self.facts.items()}
+        facts[1] = {y: max(0.4 - 0.05 * (y - 2014), 0.01) for y in self.facts[1]}
+        run = self._run(date(YEAR, 5, 20), facts=facts)
+        for f in run.forecasts:
+            self.assertGreaterEqual(f.forecast, 0.0)
+            self.assertGreaterEqual(f.ci_lower, 0.0)
+
+    def test_no_facts(self):
+        run = build_forecast({}, {}, {}, YEAR, date(YEAR, 7, 1))
+        self.assertEqual((run.method, run.forecasts), (TREND, []))
+
+
+def _mpoly():
+    return MultiPolygon(Polygon((
+        (36.9, 54.9), (37.2, 54.9), (37.2, 55.2), (36.9, 55.2), (36.9, 54.9),
+    )))
+
+
+class ForecastYieldCommandTests(TestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        full, series, weather = _synthetic_weather(n_regions=10)
+        regions = [
+            Region.objects.create(name=f'Регион {i}', code=f'fy{i}', geom=_mpoly())
+            for i in sorted(full)
+        ]
+        ids = {old: region.pk for old, region in zip(sorted(full), regions)}
+        cls.regions = regions
+        cls.facts = {ids[rid]: {y: v for y, v in by_year.items() if y < YEAR}
+                     for rid, by_year in full.items()}
+        cls.series = {(ids[rid], y): value for (rid, y), value in series.items()}
+        cls.weather = {ids[rid]: w for rid, w in weather.items()}
+
+    def _run(self, *args, facts=None):
+        out = io.StringIO()
+        facts = self.facts if facts is None else facts
+        with patch('agrocosmos.services.yield_forecast.load_facts', return_value=facts), \
+                patch('agrocosmos.services.yield_forecast.load_ndvi_series', return_value=self.series), \
+                patch('agrocosmos.services.yield_forecast.load_weather', return_value=self.weather):
+            call_command('forecast_yield', '--crop', 'grains_total', '--year', str(YEAR),
+                         *args, stdout=out)
+        return out.getvalue()
+
+    def test_saves_forecasts_and_production_model(self):
+        old = YieldForecastModel.objects.create(
+            scope='national', crop=YieldCrop.GRAINS_TOTAL, model_version='trivial_v1',
+            coefficients={}, intercept=0.0, feature_names=[], feature_scaler={},
+            r2_train=0, r2_cv=0, rmse_cv=0.5, rmse_pct=15, n_samples=1, train_years=[],
+            residuals_cv=[], is_production=True,
+        )
+        out = self._run('--date', f'{YEAR}-07-01')
+        self.assertIn('Выбрано: погода', out)
+        self.assertIn('Сохранено прогнозов: 10', out)
+
+        model = YieldForecastModel.objects.get(is_production=True)
+        old.refresh_from_db()
+        self.assertFalse(old.is_production)
+        self.assertEqual(model.model_version, 'weather_v1')
+        self.assertEqual(model.diagnostics['cutoff'], '07-01')
+        self.assertIn('w_precip_spring', model.coefficients)
+        self.assertEqual(set(model.feature_scaler), {'means', 'stds'})
+        self.assertGreater(len(model.residuals_cv), 100)
+
+        forecasts = YieldForecast.objects.filter(is_latest=True)
+        self.assertEqual(forecasts.count(), 10)
+        fc = forecasts.get(region=self.regions[0])
+        self.assertEqual((fc.year, fc.crop, fc.model_id), (YEAR, 'grains_total', model.pk))
+        self.assertEqual(fc.forecasted_at, date(YEAR, 7, 1))
+        self.assertLess(fc.ci_lower, fc.forecast_t_per_ha)
+        self.assertGreater(fc.ci_upper, fc.forecast_t_per_ha)
+        self.assertTrue(0.0 < fc.season_progress < 1.0)
+        self.assertIn('w_precip_spring', fc.features_used)
+        # «Базовая линия» в API — тренд субъекта.
+        baseline = model.diagnostics['regional_baselines'][str(self.regions[0].pk)]
+        self.assertEqual(baseline['slope'], 0.0)
+        self.assertNotEqual(baseline['intercept'], fc.forecast_t_per_ha)
+
+    def test_rerun_keeps_history_of_refinement(self):
+        self._run('--date', f'{YEAR}-05-20')
+        self._run('--date', f'{YEAR}-07-01')
+        self.assertEqual(YieldForecast.objects.count(), 20)
+        self.assertEqual(YieldForecast.objects.filter(is_latest=True).count(), 10)
+        latest = YieldForecast.objects.filter(is_latest=True).first()
+        self.assertEqual(latest.model.model_version, 'weather_v1')
+        first = YieldForecast.objects.filter(is_latest=False).first()
+        self.assertEqual(first.model.model_version, 'trend_v1')
+        self.assertEqual(YieldForecastModel.objects.filter(is_production=True).count(), 1)
+
+    def test_season_end_is_not_recomputed(self):
+        self._run('--date', f'{YEAR}-10-05')
+        out = self._run('--date', f'{YEAR}-10-12')
+        self.assertIn('Итог сезона уже сохранён', out)
+        self.assertEqual(YieldForecast.objects.count(), 10)
+        self._run('--date', f'{YEAR}-10-12', '--force')
+        self.assertEqual(YieldForecast.objects.count(), 20)
+
+    def test_region_missing_from_new_run_keeps_its_latest_forecast(self):
+        self._run('--date', f'{YEAR}-05-20')
+        lost = self.regions[0].pk
+        facts = {rid: by_year for rid, by_year in self.facts.items() if rid != lost}
+        self._run('--date', f'{YEAR}-07-01', facts=facts)
+        self.assertTrue(YieldForecast.objects.filter(region_id=lost, is_latest=True).exists())
+        self.assertEqual(YieldForecast.objects.filter(is_latest=True).count(), 10)
+
+    def test_dry_run_saves_nothing(self):
+        out = self._run('--date', f'{YEAR}-07-01', '--dry-run')
+        self.assertIn('Dry-run', out)
+        self.assertFalse(YieldForecast.objects.exists())
+        self.assertFalse(YieldForecastModel.objects.exists())
+
+    def test_no_facts(self):
+        out = self._run('--date', f'{YEAR}-07-01', facts={})
+        self.assertIn('Прогнозов нет', out)
+        self.assertFalse(YieldForecast.objects.exists())
+
+
+class SharedHelpersTests(SimpleTestCase):
+
+    def test_synthetic_weather_covers_forecast_season(self):
+        # Страховка для тестов выше: ряд погоды покрывает сезон YEAR.
+        self.assertLessEqual(WEATHER_START, date(YEAR - 1, 9, 1))
+        self.assertGreaterEqual(WEATHER_END, date(YEAR, 9, 30))
+        self.assertEqual(FLAT['precip_mm'], 1.0)

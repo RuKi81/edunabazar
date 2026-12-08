@@ -429,6 +429,8 @@
         <div style="display:flex; gap:6px; margin-bottom:6px;">
           <select id="agro-yield-crop" class="browser-default" style="flex:1; height:28px; font-size:11px;">
             <option value="grains_total">Зерновые (всего)</option>
+            <option value="wheat_winter">Пшеница озимая</option>
+            <option value="wheat_spring">Пшеница яровая</option>
           </select>
           <select id="agro-yield-year" class="browser-default" style="width:78px; height:28px; font-size:11px;">
             <option value="2026" selected>2026</option>
@@ -452,7 +454,8 @@
           <div><span style="display:inline-block; width:18px; height:12px; background:#bdbdbd; vertical-align:middle; margin-right:4px;"></span> нет прогноза</div>
         </div>
         <div style="font-size:9px; color:#777; margin-top:6px; line-height:1.3;">
-          Источник: Росстат (ЕМИСС). Базовая модель — региональный тренд.
+          Факт — Росстат (ЕМИСС). Прогноз — тренд урожайности субъекта; с июня с поправкой
+          по погоде (ERA5-Land), с августа — по погоде и NDVI, если на прошлых годах это точнее тренда.
         </div>
       </div>
 
@@ -1462,6 +1465,14 @@
       if (el) el.style.display = show ? '' : 'none';
     }
 
+    var YIELD_MODEL_LABELS = {
+      trend_v1: 'тренд', trivial_v1: 'тренд',
+      weather_v1: 'погода', weather_ndvi_v1: 'погода + NDVI'
+    };
+    function yieldModelLabel(version) {
+      return YIELD_MODEL_LABELS[version] || version || '—';
+    }
+
     function renderYieldMeta(forecastPayload) {
       var el = document.getElementById('agro-yield-meta');
       if (!el) return;
@@ -1471,7 +1482,7 @@
       }
       var m = forecastPayload.model || {};
       var s = forecastPayload.summary || {};
-      var modelTxt = (m.version || '—');
+      var modelTxt = yieldModelLabel(m.version);
       if (m.rmse_cv_t_per_ha != null) {
         modelTxt += ' · ±' + m.rmse_cv_t_per_ha.toFixed(2) + ' т/га';
       }
@@ -1496,12 +1507,12 @@
       var val = (fc.forecast_t_per_ha != null) ? fc.forecast_t_per_ha.toFixed(2) : '—';
       var lo = (fc.ci_lower != null) ? fc.ci_lower.toFixed(2) : null;
       var hi = (fc.ci_upper != null) ? fc.ci_upper.toFixed(2) : null;
-      var ci = (lo != null && hi != null) ? ' <span style="color:#666;">(95% CI: ' + lo + '–' + hi + ')</span>' : '';
+      var ci = (lo != null && hi != null) ? ' <span style="color:#666;">(интервал 80 %: ' + lo + '–' + hi + ')</span>' : '';
       var base = (fc.baseline_t_per_ha != null) ? fc.baseline_t_per_ha.toFixed(2) : null;
       var anom = (fc.anomaly_t_per_ha != null && fc.anomaly_t_per_ha !== 0)
         ? ' · аномалия ' + (fc.anomaly_t_per_ha > 0 ? '+' : '') + fc.anomaly_t_per_ha.toFixed(2)
         : '';
-      var mv = (fc.model && fc.model.version) ? fc.model.version : '';
+      var mv = (fc.model && fc.model.version) ? yieldModelLabel(fc.model.version) : '';
       var rmse = (fc.model && fc.model.rmse_cv_t_per_ha != null)
         ? ' · RMSE ±' + fc.model.rmse_cv_t_per_ha.toFixed(2) : '';
       return title

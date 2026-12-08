@@ -7,6 +7,8 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 0 4 * * * cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py fetch_news --count 3 >> /var/log/fetch_news.log 2>&1
 # Daily ERA5-Land weather top-up at 07:30 Moscow (04:30 UTC): days after the last loaded one; regions whose archive is missing or unfinished are skipped
 30 4 * * * cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py fetch_weather >> /var/log/fetch_weather.log 2>&1
+# Weekly yield forecast, Mondays June-October at 08:30 Moscow (05:30 UTC), after the weather top-up: trend + weather, + NDVI from August; the season total is saved once in October
+30 5 * 6-10 1 cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py forecast_yield >> /var/log/forecast_yield.log 2>&1
 # Daily MODIS monitoring check at 09:00 Moscow (06:00 UTC)
 0 6 * * * cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py check_monitoring >> /var/log/check_monitoring.log 2>&1
 # Daily S2+L8 monitoring check at 10:00 Moscow (07:00 UTC)
