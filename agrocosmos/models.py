@@ -1023,8 +1023,9 @@ class CropYieldStat(models.Model):
 
     «Y» при обучении моделей прогноза. Поддерживает гранулярность
     «регион» (для данных Росстата/ЕМИСС) ИЛИ «район» (для региональных
-    МСХ и партнёрских данных). Ровно один из ``region``/``district``
-    должен быть заполнен (см. CheckConstraint).
+    МСХ и партнёрских данных) ИЛИ «страна» (FAOSTAT). Ровно один из
+    ``country``/``region``/``district`` должен быть заполнен
+    (см. CheckConstraint).
     """
 
     class Source(models.TextChoices):
@@ -1032,7 +1033,12 @@ class CropYieldStat(models.Model):
         REGIONAL_MSX = 'regional_msx', 'Региональный Минсельхоз'
         MANUAL = 'manual', 'Ручная загрузка'
         PARTNER = 'partner', 'Партнёр (агрохолдинг/страховщик)'
+        FAOSTAT = 'faostat', 'FAOSTAT'
 
+    country = models.CharField(
+        max_length=2, choices=COUNTRY_CHOICES, null=True, blank=True,
+        verbose_name='Страна (если данные странового уровня)',
+    )
     region = models.ForeignKey(
         Region, null=True, blank=True, on_delete=models.CASCADE,
         related_name='yield_stats',
@@ -1079,33 +1085,49 @@ class CropYieldStat(models.Model):
             # район принадлежит региону через FK).
             models.CheckConstraint(
                 condition=(
-                    models.Q(region__isnull=False, district__isnull=True)
-                    | models.Q(region__isnull=True, district__isnull=False)
+                    models.Q(
+                        country__isnull=True,
+                        region__isnull=False, district__isnull=True,
+                    )
+                    | models.Q(
+                        country__isnull=True,
+                        region__isnull=True, district__isnull=False,
+                    )
+                    | models.Q(
+                        country__isnull=False,
+                        region__isnull=True, district__isnull=True,
+                    )
                 ),
                 name='cys_exactly_one_scope',
             ),
-            # PostgreSQL трактует NULL != NULL в unique, поэтому два
+            # PostgreSQL трактует NULL != NULL в unique, поэтому три
             # частичных UniqueConstraint — на каждый scope отдельно.
             models.UniqueConstraint(
                 fields=['region', 'year', 'crop', 'source'],
-                condition=models.Q(district__isnull=True),
+                condition=models.Q(district__isnull=True, country__isnull=True),
                 name='cys_unique_region',
             ),
             models.UniqueConstraint(
                 fields=['district', 'year', 'crop', 'source'],
-                condition=models.Q(region__isnull=True),
+                condition=models.Q(region__isnull=True, country__isnull=True),
                 name='cys_unique_district',
+            ),
+            models.UniqueConstraint(
+                fields=['country', 'year', 'crop', 'source'],
+                condition=models.Q(region__isnull=True, district__isnull=True),
+                name='cys_unique_country',
             ),
         ]
         indexes = [
             models.Index(fields=['region', 'crop', 'year'], name='cys_region_crop_year_idx'),
             models.Index(fields=['district', 'crop', 'year'], name='cys_district_crop_year_idx'),
+            models.Index(fields=['country', 'crop', 'year'], name='cys_country_crop_year_idx'),
         ]
 
     def __str__(self):
         scope = (
             self.region.name if self.region_id
-            else (self.district.name if self.district_id else '?')
+            else (self.district.name if self.district_id else (self.country or '?'))
         )
         return f'{scope} / {self.crop} / {self.year}: {self.yield_t_per_ha:.2f} т/га'
 
@@ -1283,11 +1305,15 @@ class YieldForecastModel(models.Model):
 class YieldForecast(models.Model):
     """Прогноз урожайности для (scope × год × культура) на момент времени.
 
-    Может относиться к субъекту (region) или к району (district).
-    При каждом пересчёте новая запись помечается ``is_latest=True``,
-    предыдущая того же (scope, year, crop) — ``False``. Это даёт
-    историю «как уточнялся прогноз в течение сезона».
+    Может относиться к стране (country), субъекту (region) или району
+    (district). При каждом пересчёте новая запись помечается
+    ``is_latest=True``, предыдущая того же (scope, year, crop) —
+    ``False``. Это даёт историю «как уточнялся прогноз в течение сезона».
     """
+    country = models.CharField(
+        max_length=2, choices=COUNTRY_CHOICES, null=True, blank=True,
+        verbose_name='Страна (если прогноз странового уровня)',
+    )
     region = models.ForeignKey(
         Region, null=True, blank=True, on_delete=models.CASCADE,
         related_name='yield_forecasts',
@@ -1340,8 +1366,18 @@ class YieldForecast(models.Model):
         constraints = [
             models.CheckConstraint(
                 condition=(
-                    models.Q(region__isnull=False, district__isnull=True)
-                    | models.Q(region__isnull=True, district__isnull=False)
+                    models.Q(
+                        country__isnull=True,
+                        region__isnull=False, district__isnull=True,
+                    )
+                    | models.Q(
+                        country__isnull=True,
+                        region__isnull=True, district__isnull=False,
+                    )
+                    | models.Q(
+                        country__isnull=False,
+                        region__isnull=True, district__isnull=True,
+                    )
                 ),
                 name='yfc_exactly_one_scope',
             ),
@@ -1355,13 +1391,17 @@ class YieldForecast(models.Model):
                 fields=['district', 'year', 'crop', 'is_latest'],
                 name='yfc_district_latest_idx',
             ),
+            models.Index(
+                fields=['country', 'year', 'crop', 'is_latest'],
+                name='yfc_country_latest_idx',
+            ),
             models.Index(fields=['year', 'is_latest'], name='yfc_year_latest_idx'),
         ]
 
     def __str__(self):
         scope = (
             self.region.name if self.region_id
-            else (self.district.name if self.district_id else '?')
+            else (self.district.name if self.district_id else (self.country or '?'))
         )
         return (
             f'{scope} / {self.crop} / {self.year}: '
