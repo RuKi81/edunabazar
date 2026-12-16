@@ -98,9 +98,26 @@ class Command(BaseCommand):
             help='Показать, как часто факт попадает в интервал 80 %% при низкой, '
                  'средней и высокой урожайности',
         )
+        parser.add_argument(
+            '--country-level', action='store_true',
+            help='Бэктест страновой модели (FAOSTAT × погода по странам); '
+                 'даты задаются месяцами до уборки через --months-before',
+        )
+        parser.add_argument(
+            '--months-before', nargs='+', type=int, default=None,
+            help='Горизонты прогноза в месяцах до уборочного '
+                 '(только с --country-level; по умолчанию 3 2 1 0)',
+        )
+        parser.add_argument(
+            '--countries', nargs='+', default=None,
+            help='Ограничить бэктест странами (KZ EG …; только с --country-level)',
+        )
 
     def handle(self, *args, **opts):
         crop = opts['crop']
+        if opts['country_level']:
+            self._handle_country(crop, opts)
+            return
         result = run_backtest(
             crop,
             crop_type=CROP_TO_NDVI_FILTER.get(crop, 'arable'),
@@ -123,6 +140,42 @@ class Command(BaseCommand):
         self._print_trend(result['trend_all'])
         self._intervals = opts['intervals']
         self._print_cutoffs(result['cutoffs'], per_year=opts['per_year'])
+
+    def _handle_country(self, crop, opts):
+        """Бэктест страновой (pooled) модели по горизонтам до уборки."""
+        from agrocosmos.services.yield_country import (
+            DEFAULT_MONTHS_BEFORE, EVAL_FROM_YEAR, run_country_backtest,
+        )
+        result = run_country_backtest(
+            crop, scheme=opts['scheme'],
+            months_before=tuple(opts['months_before'] or DEFAULT_MONTHS_BEFORE),
+            countries=opts['countries'],
+        )
+        self.stdout.write(self.style.MIGRATE_HEADING(
+            f'═══ Бэктест странового прогноза урожайности: {crop} ═══'
+        ))
+        if result is None:
+            self.stdout.write(self.style.ERROR(
+                'Недостаточно эталонов урожайности по странам '
+                '(CropYieldStat со скоупом country — см. import_fao_yield).'
+            ))
+            return
+        first, last = result['weather_days']
+        self.stdout.write(
+            f'  Стран: {len(result["countries"])} ({", ".join(result["countries"])}); '
+            f'погода {first}–{last}; схема {result["scheme"]}; '
+            f'метрики на годах {EVAL_FROM_YEAR}+'
+        )
+        for horizon in result['horizons']:
+            mb = horizon['months_before']
+            label = 'конец сезона' if mb == 0 else f'за {mb} мес. до уборки'
+            self.stdout.write(f'  ── {label} (n={horizon["n"]}) ──')
+            for cc, m in sorted(horizon['per_country'].items()):
+                skill = (1 - m['rmse_model'] / m['rmse_trend']) * 100 if m['rmse_trend'] > 0 else 0.0
+                self.stdout.write(
+                    f'    {cc}: тренд {m["rmse_trend"]:.3f} → модель '
+                    f'{m["rmse_model"]:.3f} ({skill:+.1f} %, n={m["n"]})'
+                )
 
     def _print_inputs(self, result):
         fact_years = result['fact_years']

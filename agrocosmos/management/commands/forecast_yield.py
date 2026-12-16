@@ -67,8 +67,19 @@ class Command(BaseCommand):
             help='Пересчитать итог сезона, даже если он уже сохранён',
         )
         parser.add_argument('--dry-run', action='store_true', help='Ничего не сохранять')
+        parser.add_argument(
+            '--country-level', action='store_true',
+            help='Прогноз на уровне стран (FAOSTAT × погода по странам)',
+        )
+        parser.add_argument(
+            '--countries', nargs='+', default=None,
+            help='Страны для расчёта (только с --country-level; по умолчанию все на мониторинге)',
+        )
 
     def handle(self, *args, **opts):
+        if opts['country_level']:
+            self._handle_country(opts)
+            return
         forecast_date = opts['date'] or _dt.date.today()
         year = opts['year'] or forecast_date.year
         for crop in opts['crop']:
@@ -176,4 +187,100 @@ class Command(BaseCommand):
                     model=model, is_latest=True,
                 )
                 for f in run.forecasts
+            ])
+
+    # ── Страновой уровень ────────────────────────────────────────────
+    def _handle_country(self, opts) -> None:
+        """Прогноз на уровне стран: pooled-модель + правило навыка."""
+        from agrocosmos.services.yield_country import forecast_country
+        forecast_date = opts['date'] or _dt.date.today()
+        year = opts['year'] or forecast_date.year
+        for crop in opts['crop']:
+            self.stdout.write(self.style.MIGRATE_HEADING(
+                f'═══ Прогноз урожайности по странам: {crop}, '
+                f'{year} год, на {forecast_date} ═══'
+            ))
+            result = forecast_country(
+                crop, year, forecast_date, countries=opts['countries'],
+            )
+            if result is None:
+                self.stdout.write(self.style.ERROR(
+                    '  Недостаточно данных: проверьте эталон FAOSTAT '
+                    '(import_fao_yield) и погоду по странам.'
+                ))
+                continue
+            self.stdout.write(
+                f'  Обучение: {result["n_train"]} строк, годы '
+                f'{result["train_years"][0]}–{result["train_years"][-1]}'
+            )
+            for f in result['forecasts']:
+                skill = f['skill_pct']
+                skill_s = f'{skill:+.1f} %' if skill is not None else 'нет'
+                method = 'погода' if f['model_used'] else 'только тренд'
+                self.stdout.write(
+                    f'  {f["country"]}: {f["forecast"]:.2f} т/га '
+                    f'(тренд {f["trend"]:.2f}, поправка {f["deviation"]:+.2f}; '
+                    f'{method}, навык {skill_s}); '
+                    f'интервал 80 % [{f["ci_lower"]:.2f}; {f["ci_upper"]:.2f}]'
+                )
+            if opts['dry_run']:
+                self.stdout.write(self.style.WARNING('  Dry-run: ничего не сохранено.'))
+                continue
+            self._save_country(result, crop, year, forecast_date)
+            self.stdout.write(self.style.SUCCESS(
+                f'  Сохранено прогнозов: {len(result["forecasts"])}'
+            ))
+
+    @staticmethod
+    def _save_country(result, crop, year, forecast_date) -> None:
+        """Сохранить страновую модель и прогнозы по странам."""
+        params = result['params']
+        with transaction.atomic():
+            YieldForecastModel.objects.filter(
+                scope=YieldForecastModel.Scope.COUNTRIES, region__isnull=True,
+                crop=crop, is_production=True,
+            ).update(is_production=False)
+            model = YieldForecastModel.objects.create(
+                scope=YieldForecastModel.Scope.COUNTRIES, region=None, crop=crop,
+                model_version='country_pooled_v1',
+                coefficients=dict(zip(result['feature_names'], params['coef'])),
+                intercept=params['intercept'],
+                feature_names=result['feature_names'],
+                feature_scaler={'means': params['means'], 'stds': params['stds']},
+                r2_train=result['metrics']['r2_train'],
+                r2_cv=result['metrics']['r2_cv'],
+                rmse_cv=result['metrics']['rmse_cv'],
+                rmse_pct=result['metrics']['rmse_pct'],
+                n_samples=params['n_train'], train_years=result['train_years'],
+                residuals_cv=result['metrics']['residuals_cv'],
+                is_production=True,
+                diagnostics={
+                    'method': 'country_pooled',
+                    'year': year,
+                    'forecast_date': forecast_date.isoformat(),
+                    'alpha': params['alpha'],
+                    'skills': {
+                        cc: v for cc, v in result['skills'].items()
+                    },
+                    'country_baselines': {
+                        f['country']: {'intercept': f['trend'], 'slope': 0.0}
+                        for f in result['forecasts']
+                    },
+                },
+            )
+            YieldForecast.objects.filter(
+                crop=crop, year=year, is_latest=True,
+                country__in=[f['country'] for f in result['forecasts']],
+            ).update(is_latest=False)
+            YieldForecast.objects.bulk_create([
+                YieldForecast(
+                    country=f['country'], region=None, district=None,
+                    year=year, crop=crop, forecasted_at=forecast_date,
+                    season_progress=_season_progress(year, forecast_date),
+                    forecast_t_per_ha=f['forecast'],
+                    ci_lower=f['ci_lower'], ci_upper=f['ci_upper'],
+                    features_used=f['features'],
+                    model=model, is_latest=True,
+                )
+                for f in result['forecasts']
             ])

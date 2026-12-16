@@ -1212,6 +1212,7 @@ class YieldForecastModel(models.Model):
         NATIONAL = 'national', 'Вся РФ'
         FED_OKRUG = 'fed_okrug', 'Федеральный округ'
         REGION = 'region', 'Субъект РФ'
+        COUNTRIES = 'countries', 'Несколько стран'
 
     scope = models.CharField(
         max_length=10, choices=Scope.choices, default=Scope.NATIONAL,
