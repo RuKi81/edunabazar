@@ -83,6 +83,14 @@ ALIASES = {
     'ulytau': ('улутауская', 'ұлытау', 'ulytau', 'ułytaū'),
 }
 
+# Год образования субъекта: более ранние значения в его файле — ряд
+# области-предшественника (Жетісу 2021 = старая Алматинская), не берём.
+FORMED = {'shymkent': 2018, 'abay': 2022, 'zhetisu': 2022, 'ulytau': 2022}
+
+# Зерновых практически нет (сотни га): ряд с пропусками и скачками
+# 1 → 47 ц/га — эталоном для модели служить не может.
+NEGLIGIBLE = {'atyrau': 'посевы зерновых единичны, ряд неустойчив'}
+
 AGRI_RE = re.compile(r'сельского|лесного|охотничьего', re.I)
 SECTION_LINK = re.compile(r'href="([^"]*dynamic-tables/(\d+)/)"')
 FILE_LINK = re.compile(
@@ -296,8 +304,15 @@ class Command(BaseCommand):
         self.stdout.write(self.style.MIGRATE_HEADING(
             '═══ Импорт урожайности по областям Казахстана ═══'))
         rows = []          # (region_id, year, t/ha)
+        purge = []         # (region_id, до какого года удалить; None — всё)
         unmatched = []
         for slug in slugs:
+            if slug in NEGLIGIBLE:
+                self.stdout.write(
+                    f'  {slug} ({SLUGS[slug]}): пропущена — {NEGLIGIBLE[slug]}')
+                purge.append((match_region(slug, regions), None))
+                continue
+            conflicts = []
             try:
                 if opts['dir']:
                     series = parse_oblast_row(
@@ -317,9 +332,17 @@ class Command(BaseCommand):
                                     f'{fid}/file/ru/', timeout=120,
                                 ).content)
                                 tmp.flush()
-                                # файлы дополняют друг друга (разные периоды)
-                                series.update(
-                                    parse_oblast_row(Path(tmp.name), fmt))
+                                # Файлы дополняют друг друга (разные
+                                # периоды); при расхождении верим первому —
+                                # профильному файлу зерновых.
+                                part = parse_oblast_row(Path(tmp.name), fmt)
+                                conflicts += [
+                                    f'{y}: {series[y]:g} / {v:g}'
+                                    for y, v in sorted(part.items())
+                                    if y in series and abs(series[y] - v) > 0.05
+                                ]
+                                for y, v in part.items():
+                                    series.setdefault(y, v)
                         except Exception as e:
                             last_err = e
                     if not series:
@@ -332,6 +355,14 @@ class Command(BaseCommand):
                 unmatched.append(slug)
                 self.stderr.write(f'  {slug} ({SLUGS[slug]}): Region не найден')
                 continue
+            series = {
+                y: v for y, v in series.items() if y >= FORMED.get(slug, 0)
+            }
+            if not series:
+                self.stderr.write(f'  {slug} ({SLUGS[slug]}): нет лет после образования')
+                continue
+            if slug in FORMED:
+                purge.append((pk, FORMED[slug]))
             for year, centners in series.items():
                 rows.append((pk, year, centners / 10.0))
             years = sorted(series)
@@ -339,6 +370,9 @@ class Command(BaseCommand):
                 f'  {slug} ({SLUGS[slug]}): {len(series)} лет '
                 f'({years[0]}–{years[-1]})'
             )
+            if conflicts:
+                self.stdout.write(self.style.WARNING(
+                    f'    расхождение файлов, ц/га: {"; ".join(conflicts)}'))
 
         self.stdout.write(f'  Строк к записи: {len(rows)}')
         if unmatched:
@@ -350,6 +384,19 @@ class Command(BaseCommand):
 
         saved = 0
         with transaction.atomic():
+            # Ранее загруженное этой командой, что эталоном больше не
+            # считается: исключённые области, годы до образования субъекта.
+            for pk, before in purge:
+                stale = CropYieldStat.objects.filter(
+                    region_id=pk, district__isnull=True,
+                    crop=YieldCrop.GRAINS_TOTAL,
+                    source=CropYieldStat.Source.NATIONAL_STAT,
+                )
+                if before is not None:
+                    stale = stale.filter(year__lt=before)
+                dropped = stale.delete()[0] if pk else 0
+                if dropped:
+                    self.stdout.write(f'  Удалено устаревших строк: {dropped}')
             for region_id, year, t_per_ha in rows:
                 CropYieldStat.objects.update_or_create(
                     region_id=region_id, country=None, district=None,

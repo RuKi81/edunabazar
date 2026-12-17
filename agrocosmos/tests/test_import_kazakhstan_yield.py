@@ -196,3 +196,30 @@ class CommandImportTests(TestCase):
                 stdout=out, stderr=err,
             )
         self.assertFalse(CropYieldStat.objects.exists())
+
+    def test_years_before_formation_dropped_and_purged(self):
+        """Жетісу образована в 2022: более ранние годы — ряд предшественника."""
+        region = Region.objects.create(
+            name='Жетысуская область', code='kz-zh', country='KZ', geom=_mpoly())
+        CropYieldStat.objects.create(
+            region=region, year=2021, crop=YieldCrop.GRAINS_TOTAL,
+            yield_t_per_ha=2.84, source=CropYieldStat.Source.NATIONAL_STAT)
+        data = [[None, 2021, 2022, 2023, 2024], ['Всего', 28.4, 26.2, 27.1, 26.2]]
+        with TemporaryDirectory() as d:
+            _xlsx(Path(d) / 'zhetisu.xls', {'лист': data})
+            call_command('import_kazakhstan_yield', '--dir', d, '--only', 'zhetisu',
+                         stdout=io.StringIO())
+        years = sorted(CropYieldStat.objects.filter(region=region).values_list('year', flat=True))
+        self.assertEqual(years, [2022, 2023, 2024])
+
+    def test_negligible_region_skipped_and_purged(self):
+        region = Region.objects.create(
+            name='Атырауская область', code='kz-at', country='KZ', geom=_mpoly())
+        CropYieldStat.objects.create(
+            region=region, year=2016, crop=YieldCrop.GRAINS_TOTAL,
+            yield_t_per_ha=4.7, source=CropYieldStat.Source.NATIONAL_STAT)
+        with TemporaryDirectory() as d:
+            _crop_rows_file(Path(d) / 'atyrau.xls')
+            call_command('import_kazakhstan_yield', '--dir', d, '--only', 'atyrau',
+                         stdout=io.StringIO())
+        self.assertFalse(CropYieldStat.objects.filter(region=region).exists())

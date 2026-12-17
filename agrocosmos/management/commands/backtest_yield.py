@@ -27,7 +27,7 @@ from agrocosmos.services.countries import COUNTRIES, DEFAULT_COUNTRY
 from agrocosmos.management.commands.compute_yield_features import (
     CROP_TO_NDVI_FILTER,
 )
-from agrocosmos.models import YieldCrop
+from agrocosmos.models import Region, YieldCrop
 from agrocosmos.services.yield_backtest import (
     DEFAULT_CUTOFFS, SCHEMES, SEASON_END, TREND_WINDOW, run_backtest,
 )
@@ -67,6 +67,7 @@ LABEL_WIDTH = 28
 class Command(BaseCommand):
     help = 'Бэктест прогноза урожайности по датам прогноза против прогноза «по тренду»'
     _intervals = False
+    _region_names = None
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -94,6 +95,10 @@ class Command(BaseCommand):
         parser.add_argument(
             '--per-year', action='store_true',
             help='Показать разбивку по годам',
+        )
+        parser.add_argument(
+            '--per-region', action='store_true',
+            help='Показать разбивку по субъектам (все годы с прогнозом)',
         )
         parser.add_argument(
             '--intervals', action='store_true',
@@ -151,6 +156,10 @@ class Command(BaseCommand):
         self._print_inputs(result)
         self._print_trend(result['trend_all'])
         self._intervals = opts['intervals']
+        self._region_names = None
+        if opts['per_region']:
+            self._region_names = dict(
+                Region.objects.filter(country=country).values_list('pk', 'name'))
         self._print_cutoffs(result['cutoffs'], per_year=opts['per_year'])
 
     def _handle_country(self, crop, opts):
@@ -285,6 +294,13 @@ class Command(BaseCommand):
                 f'      факт внутри интервала 80 % (низкая / средняя / высокая урожайность): '
                 f'одной ширины — {_thirds(coverage["absolute"])}; '
                 f'в долях тренда — {_thirds(coverage["relative"])}'
+            )
+        for region_id, m in (variant['per_region'].items() if self._region_names else ()):
+            name = f'{self._region_names.get(region_id, region_id)}: n={m["n"]}'
+            self.stdout.write(
+                f'      {name:<{LABEL_WIDTH + 1}}  {m["rmse_model"]:>7.3f}  '
+                f'{m["rmse_trend"]:>7.3f}  {"":>8}  {"":>11}  {"":>10}  '
+                f'{_signed_pct(m["skill_pct"]):>9}'
             )
         if per_year:
             for year, m in variant['per_year'].items():

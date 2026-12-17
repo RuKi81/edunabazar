@@ -390,6 +390,22 @@ def _complete_pairs_by_year(variant, samples, in_pairs, ndvi, weather) -> dict[i
     return by_year
 
 
+def _per_region(regions, predicted, model, trend, actual) -> dict[int, dict]:
+    """Точность модели и тренда по субъектам — на всех годах с прогнозом."""
+    out = {}
+    for region in sorted(set(regions[predicted].tolist())):
+        mask = predicted & (regions == region)
+        rmse_model = error_metrics(model[mask], actual[mask])['rmse']
+        rmse_trend = error_metrics(trend[mask], actual[mask])['rmse']
+        out[int(region)] = {
+            'n': int(mask.sum()),
+            'rmse_model': rmse_model,
+            'rmse_trend': rmse_trend,
+            'skill_pct': _skill_pct(rmse_model, rmse_trend),
+        }
+    return out
+
+
 def _evaluate_variant(variant, samples, in_pairs, ndvi, weather, scheme, alpha, zones) -> dict:
     """Точность модели, тренда и тренда со сдвигом на одной выборке.
 
@@ -405,7 +421,8 @@ def _evaluate_variant(variant, samples, in_pairs, ndvi, weather, scheme, alpha, 
         'n_features': sum(features_by_year.values()),
         'features_by_year': dict(sorted(features_by_year.items())),
         'feature_names': [], 'model': None, 'trend': None, 'shifted': None,
-        'skill_pct': None, 'per_year': {}, 'all_years': None, 'coverage': None,
+        'skill_pct': None, 'per_year': {}, 'per_region': {}, 'all_years': None,
+        'coverage': None,
     }
 
     primary = weather if variant.weather else ndvi
@@ -457,6 +474,7 @@ def _evaluate_variant(variant, samples, in_pairs, ndvi, weather, scheme, alpha, 
             'rmse_shifted': rmse['shifted'],
             'skill_pct': _skill_pct(rmse['model'], rmse['trend']),
         }
+    out['per_region'] = _per_region(regions, predicted, forecasts['model'], trend, actual)
     if predicted.sum() > compared.sum():
         model = error_metrics(forecasts['model'][predicted], actual[predicted])
         by_trend = error_metrics(trend[predicted], actual[predicted])

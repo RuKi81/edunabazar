@@ -839,6 +839,14 @@ class BacktestCommandTests(TestCase):
         self.assertIn('Субъектов с фактом: 1,', out)
         self.assertFalse(YieldForecast.objects.exists())
 
+    def test_per_region_breakdown(self):
+        result = run_backtest(YieldCrop.GRAINS_TOTAL)
+        per_region = _variant(result, SEASON_END)['per_region']
+        self.assertEqual(len(per_region), 12)
+        self.assertTrue(all(m['n'] >= 1 for m in per_region.values()))
+        self.assertIn('Регион 1: n=', self._run('--per-region'))
+        self.assertNotIn('Регион 1: n=', self._run())
+
     def test_rejects_mixed_country_scopes(self):
         from django.core.management.base import CommandError
         for args in (('--country', 'KZ', '--country-level'), ('--countries', 'KZ')):
