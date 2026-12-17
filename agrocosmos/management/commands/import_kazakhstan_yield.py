@@ -79,8 +79,8 @@ ALIASES = {
     'turkestan': ('туркестанская', 'turkistan', 'turkestan'),
     'shymkent': ('шымкент', 'shymkent'),
     'abay': ('абай', 'abai', 'abay'),
-    'zhetisu': ('жетісу', 'zhetisu', 'jetisu'),
-    'ulytau': ('ұлытау', 'ulytau', 'ułytaū'),
+    'zhetisu': ('жетысуская', 'жетісу', 'zhetisu', 'zhetysu', 'jetisu'),
+    'ulytau': ('улутауская', 'ұлытау', 'ulytau', 'ułytaū'),
 }
 
 AGRI_RE = re.compile(r'сельского|лесного|охотничьего', re.I)
