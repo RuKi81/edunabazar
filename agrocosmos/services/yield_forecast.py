@@ -13,6 +13,12 @@
 
 Интервал прогноза — 10-й и 90-й процентили ошибок той же модели на годах,
 которых она не видела, поэтому он зависит от даты прогноза.
+
+По другим странам (``run_forecast(country=...)``) история NDVI короткая,
+а эталон неоднороден (орошаемый юг Казахстана от погоды не зависит),
+поэтому модель — только погодная, и правило точности применяется к
+каждому субъекту отдельно: где на его истории модель не точнее тренда
+или истории мало, остаётся тренд субъекта.
 """
 from __future__ import annotations
 
@@ -43,6 +49,8 @@ MIN_SKILL_PCT = 2.0
 MIN_CI_RESIDUALS = 30
 # Интервал считается отдельно по группам субъектов с близкой урожайностью.
 N_INTERVAL_GROUPS = 3
+# Меньше проверочных лет у субъекта — судить о модели по нему нельзя.
+MIN_REGION_RESIDUALS = 10
 
 TREND, WEATHER, WEATHER_NDVI = 'trend', 'weather', 'weather_ndvi'
 MODEL_VERSIONS = {TREND: 'trend_v1', WEATHER: 'weather_v1', WEATHER_NDVI: 'weather_ndvi_v1'}
@@ -57,6 +65,8 @@ class RegionForecast:
     trend: float
     features: dict
     completeness: float
+    # Поправка модели применена (иначе прогноз равен тренду субъекта).
+    model_used: bool = True
 
 
 @dataclass
@@ -71,6 +81,9 @@ class ForecastRun:
     residuals: list[float]
     feature_names: list[str] = field(default_factory=list)
     stages: list[dict] = field(default_factory=list)   # параметры ступеней модели
+    country: str = DEFAULT_COUNTRY
+    # Точность модели против тренда по субъектам, % (правило по субъектам).
+    region_skills: dict = field(default_factory=dict)
 
 
 def forecast_cutoff(year: int, forecast_date: _dt.date) -> Optional[str]:
@@ -100,7 +113,7 @@ def _matrix(features: list) -> tuple[list[str], np.ndarray]:
     return names, X
 
 
-def _skill(pred, anomaly, actual, trend) -> Optional[dict]:
+def _skill(pred, anomaly, actual, trend, regions) -> Optional[dict]:
     """Точность прогноза модели на годах, которых она не видела."""
     ok = ~np.isnan(pred)
     if ok.sum() < MIN_CI_RESIDUALS:
@@ -111,6 +124,8 @@ def _skill(pred, anomaly, actual, trend) -> Optional[dict]:
         'n': model['n'], 'rmse_model': model['rmse'], 'rmse_trend': by_trend['rmse'],
         'skill_pct': (1.0 - model['rmse'] / by_trend['rmse']) * 100.0 if by_trend['rmse'] > 0 else 0.0,
         'residuals': (anomaly - pred)[ok],
+        'anomaly': anomaly[ok],
+        'regions': regions[ok],
         'levels': trend[ok],
         'mean_actual': float(actual[ok].mean()),
         'spread': float(np.sum((anomaly[ok] - anomaly[ok].mean()) ** 2)),
@@ -154,11 +169,55 @@ def _evaluate_candidates(X_weather, X_ndvi, regions, years, anomaly, actual, tre
     candidates = {}
     if X_weather.shape[1] and len(years):
         pred = predict_out_of_sample(X_weather, anomaly, years, groups=regions, fit_intercept=False)
-        candidates[WEATHER] = _skill(pred, anomaly, actual, trend)
+        candidates[WEATHER] = _skill(pred, anomaly, actual, trend, regions)
         if X_ndvi.shape[1]:
             pred = predict_two_stage(X_weather, X_ndvi, anomaly, years, groups=regions)
-            candidates[WEATHER_NDVI] = _skill(pred, anomaly, actual, trend)
+            candidates[WEATHER_NDVI] = _skill(pred, anomaly, actual, trend, regions)
     return {name: c for name, c in candidates.items() if c is not None}
+
+
+def region_skills(chosen: Optional[dict]) -> dict[int, float]:
+    """Насколько модель точнее тренда на истории каждого субъекта, %.
+
+    Только субъекты, у которых проверочных лет не меньше
+    ``MIN_REGION_RESIDUALS``.
+    """
+    out = {}
+    if not chosen:
+        return out
+    for region in np.unique(chosen['regions']):
+        mask = chosen['regions'] == region
+        by_trend = float(np.sqrt(np.mean(chosen['anomaly'][mask] ** 2)))
+        if mask.sum() < MIN_REGION_RESIDUALS or by_trend <= 0:
+            continue
+        model = float(np.sqrt(np.mean(chosen['residuals'][mask] ** 2)))
+        out[int(region)] = (1.0 - model / by_trend) * 100.0
+    return out
+
+
+def _target_forecasts(method, rows, n_history, trend, correction, completeness,
+                      model_bounds, trend_bounds, trend_only, features) -> list:
+    """Прогнозы субъектов на год прогноза (выборки после истории)."""
+    regions = [row[0] for row in rows]
+    forecasts = []
+    for i in range(n_history, len(rows)):
+        k = i - n_history
+        by_model = method != TREND and int(regions[i]) not in trend_only
+        q_low, q_high = (b[k] for b in (model_bounds if by_model else trend_bounds))
+        value = max(float(trend[i] + (correction[i] if by_model else 0.0)), 0.0)
+        used = {}
+        if by_model:
+            used.update(features[0][i] or {})
+        if by_model and method == WEATHER_NDVI:
+            used.update(features[1][i] or {})
+        forecasts.append(RegionForecast(
+            region_id=int(regions[i]), forecast=value,
+            ci_lower=max(value + float(q_low), 0.0), ci_upper=max(value + float(q_high), 0.0),
+            trend=float(trend[i]), features={name: round(v, 4) for name, v in used.items()},
+            completeness=float(completeness[i]) if by_model else 1.0,
+            model_used=by_model,
+        ))
+    return forecasts
 
 
 def _choose(candidates: dict) -> str:
@@ -253,10 +312,13 @@ def interval_bounds(residuals, levels, target_levels) -> tuple[np.ndarray, np.nd
 def build_forecast(
     facts: dict[int, dict[int, float]], series: dict, weather: dict,
     year: int, forecast_date: _dt.date, trend_window: int = TREND_WINDOW,
+    use_ndvi: bool = True, gate_by_region: bool = False,
 ) -> ForecastRun:
     """Прогноз урожая ``year`` по данным, доступным на ``forecast_date``.
 
     Факты за ``year`` и более поздние годы не используются, даже если есть.
+    ``gate_by_region`` — применять поправку модели только к субъектам, на
+    истории которых она точнее тренда (остальным — тренд субъекта).
     """
     cutoff = forecast_cutoff(year, forecast_date)
     history, targets = _samples(facts, year, trend_window)
@@ -267,7 +329,8 @@ def build_forecast(
     anomaly = actual - trend
     past = np.arange(len(rows)) < len(history)
 
-    with_ndvi = cutoff == SEASON_END or forecast_date >= _dt.date(year, *NDVI_FROM)
+    with_ndvi = use_ndvi and (
+        cutoff == SEASON_END or forecast_date >= _dt.date(year, *NDVI_FROM))
     weather_features, ndvi_features = _features(rows, cutoff, with_ndvi, series, weather)
     weather_matrix, ndvi_matrix = _matrix(weather_features), _matrix(ndvi_features)
 
@@ -286,21 +349,19 @@ def build_forecast(
         residuals, chosen['levels'] if chosen else trend[past], trend[~past],
     )
 
-    forecasts = []
-    for i in range(len(history), len(rows)):
-        q_low, q_high = low[i - len(history)], high[i - len(history)]
-        value = max(float(trend[i] + correction[i]), 0.0)
-        used = {}
-        if method != TREND:
-            used.update(weather_features[i] or {})
-        if method == WEATHER_NDVI:
-            used.update(ndvi_features[i] or {})
-        forecasts.append(RegionForecast(
-            region_id=int(regions[i]), forecast=value,
-            ci_lower=max(value + float(q_low), 0.0), ci_upper=max(value + float(q_high), 0.0),
-            trend=float(trend[i]), features={k: round(v, 4) for k, v in used.items()},
-            completeness=float(completeness[i]),
-        ))
+    skills, trend_only = {}, set()
+    if gate_by_region and method != TREND:
+        skills = region_skills(chosen)
+        trend_only = {
+            int(r) for r in regions[~past] if skills.get(int(r), -np.inf) < MIN_SKILL_PCT
+        }
+    forecasts = _target_forecasts(
+        method, rows, len(history), trend, correction, completeness,
+        (low, high),
+        # Интервал прогноза по тренду — по ошибкам тренда, а не модели.
+        interval_bounds(anomaly[past], trend[past], trend[~past]),
+        trend_only, (weather_features, ndvi_features),
+    )
     return ForecastRun(
         year=year, forecast_date=forecast_date, cutoff=cutoff, method=method,
         candidates={
@@ -309,7 +370,7 @@ def build_forecast(
         },
         forecasts=forecasts, metrics=metrics, residuals=[float(r) for r in residuals],
         feature_names=[name for stage in stages for name in stage['features']],
-        stages=stages,
+        stages=stages, region_skills=skills,
     )
 
 
@@ -326,4 +387,28 @@ def run_forecast(
         weather = load_weather(
             facts, _dt.date(fact_years[0] - 1, 9, 1), _dt.date(year, 12, 31),
         )
-    return build_forecast(facts, series, weather, year, forecast_date)
+    foreign = country != DEFAULT_COUNTRY
+    run = build_forecast(
+        facts, series, weather, year, forecast_date,
+        use_ndvi=not foreign, gate_by_region=foreign,
+    )
+    run.country = country
+    return run
+
+
+def production_models(crop: str, country: str = DEFAULT_COUNTRY) -> list:
+    """Действующие модели регионального прогноза страны (свежие — первыми).
+
+    Модели всех стран лежат в одном скоупе ``national``; страна записана
+    в ``diagnostics['country']`` (у моделей до появления других стран её
+    нет — это Россия).
+    """
+    from agrocosmos.models import YieldForecastModel
+    models = YieldForecastModel.objects.filter(
+        scope=YieldForecastModel.Scope.NATIONAL, region__isnull=True,
+        crop=crop, is_production=True,
+    ).order_by('-trained_at')
+    return [
+        m for m in models
+        if ((m.diagnostics or {}).get('country') or DEFAULT_COUNTRY) == country
+    ]

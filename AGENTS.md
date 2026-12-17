@@ -65,6 +65,14 @@
   Модель общая (pooled); поправка применяется, только если навык страны ≥
   `MIN_SKILL_PCT`, иначе — чистый тренд (Египет так и работает: орошение).
 
+- Прогноз по субъектам других стран: `forecast_yield --country KZ` и
+  `backtest_yield --country KZ` (эталон — нацстатистика, для Казахстана
+  `import_kazakhstan_yield`). Там модель только погодная и применяется к
+  субъекту, лишь если на его истории она точнее тренда; модели всех стран
+  лежат в скоупе `national`, страна — в `diagnostics['country']`
+  (`yield_forecast.production_models`). Выборки `YieldForecast` по субъектам
+  фильтровать по `region__country`.
+
 ## Деплой
 
 - Push в `main` → CI (flake8, тесты) → автодеплой на VM1; см. `ARCHITECTURE.md` §10.

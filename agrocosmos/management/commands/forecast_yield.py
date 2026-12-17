@@ -17,12 +17,15 @@
 
     # Посмотреть, ничего не сохраняя
     python manage.py forecast_yield --crop wheat_winter --date 2026-07-01 --dry-run
+
+    # Субъекты другой страны (эталон — нацстатистика, см. import_kazakhstan_yield)
+    python manage.py forecast_yield --country KZ --crop grains_total
 """
 from __future__ import annotations
 
 import datetime as _dt
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
 from agrocosmos.management.commands.compute_yield_features import (
@@ -31,8 +34,10 @@ from agrocosmos.management.commands.compute_yield_features import (
 from agrocosmos.models import YieldCrop, YieldForecast, YieldForecastModel
 from agrocosmos.services.yield_backtest import SEASON_END
 from agrocosmos.services.yield_features import SEASON_DOY_END, SEASON_DOY_START
+from agrocosmos.services.countries import COUNTRIES, DEFAULT_COUNTRY
 from agrocosmos.services.yield_forecast import (
-    MODEL_VERSIONS, TREND, WEATHER, WEATHER_NDVI, run_forecast,
+    MODEL_VERSIONS, TREND, WEATHER, WEATHER_NDVI, production_models,
+    run_forecast,
 )
 
 DEFAULT_CROPS = (YieldCrop.GRAINS_TOTAL, YieldCrop.WHEAT_WINTER, YieldCrop.WHEAT_SPRING)
@@ -76,18 +81,29 @@ class Command(BaseCommand):
             help='Страны для расчёта (только с --country-level; по умолчанию все на мониторинге)',
         )
 
+        parser.add_argument(
+            '--country', type=str.upper, choices=[c.code for c in COUNTRIES],
+            default=None, help='Страна, по субъектам которой считать прогноз (по умолчанию RU)',
+        )
+
     def handle(self, *args, **opts):
+        if opts['country_level'] and opts['country'] is not None:
+            raise CommandError('--country — для прогноза по субъектам; используйте --countries')
+        if not opts['country_level'] and opts['countries']:
+            raise CommandError('--countries требует --country-level; для субъектов используйте --country')
         if opts['country_level']:
             self._handle_country(opts)
             return
+        country = opts['country'] or DEFAULT_COUNTRY
         forecast_date = opts['date'] or _dt.date.today()
         year = opts['year'] or forecast_date.year
         for crop in opts['crop']:
             self.stdout.write(self.style.MIGRATE_HEADING(
-                f'═══ Прогноз урожайности: {crop}, {year} год, на {forecast_date} ═══'
+                f'═══ Прогноз урожайности: {crop}, {country}, {year} год, на {forecast_date} ═══'
             ))
             run = run_forecast(
                 crop, year, forecast_date, crop_type=CROP_TO_NDVI_FILTER.get(crop, 'arable'),
+                country=country,
             )
             self._print_run(run)
             if not run.forecasts:
@@ -123,6 +139,12 @@ class Command(BaseCommand):
                 f'(тренд {sum(trends) / len(trends):.2f}); ширина интервала 80 % — '
                 f'от {min(widths):.2f} до {max(widths):.2f} т/га по группам урожайности'
             )
+            by_trend = sum(not f.model_used for f in run.forecasts)
+            if run.method != TREND and by_trend:
+                self.stdout.write(
+                    f'  С поправкой модели: {len(values) - by_trend}; по тренду субъекта '
+                    f'(модель на его истории не точнее или истории мало): {by_trend}'
+                )
 
     @staticmethod
     def _season_end_saved(run, crop) -> bool:
@@ -130,7 +152,7 @@ class Command(BaseCommand):
             return False
         latest = (
             YieldForecast.objects
-            .filter(crop=crop, year=run.year, is_latest=True, region__isnull=False)
+            .filter(crop=crop, year=run.year, is_latest=True, region__country=run.country)
             .select_related('model').first()
         )
         return bool(latest and (latest.model.diagnostics or {}).get('cutoff') == SEASON_END)
@@ -145,9 +167,9 @@ class Command(BaseCommand):
                 means[name] = stage['means'][k]
                 stds[name] = stage['stds'][k]
         with transaction.atomic():
+            # Модели других стран остаются действующими.
             YieldForecastModel.objects.filter(
-                scope=YieldForecastModel.Scope.NATIONAL, region__isnull=True,
-                crop=crop, is_production=True,
+                pk__in=[m.pk for m in production_models(crop, run.country)],
             ).update(is_production=False)
             model = YieldForecastModel.objects.create(
                 scope=YieldForecastModel.Scope.NATIONAL, region=None, crop=crop,
@@ -161,6 +183,14 @@ class Command(BaseCommand):
                 residuals_cv=run.residuals, is_production=True,
                 diagnostics={
                     'method': run.method,
+                    'country': run.country,
+                    # Субъекты, которым поправка модели не применена.
+                    'trend_only_regions': [
+                        f.region_id for f in run.forecasts if not f.model_used
+                    ],
+                    'region_skills': {
+                        str(r): round(s, 1) for r, s in run.region_skills.items()
+                    },
                     'cutoff': run.cutoff,
                     'year': run.year,
                     'forecast_date': run.forecast_date.isoformat(),

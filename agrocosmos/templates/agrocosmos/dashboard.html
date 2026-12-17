@@ -1504,6 +1504,11 @@
       } else if (s.n_regions != null) {
         summaryTxt = s.n_regions + ' регионов · ср. '
           + (s.mean_t_per_ha != null ? s.mean_t_per_ha.toFixed(2) : '—') + ' т/га';
+        var fallback = forecastPayload.country_forecast;
+        if (fallback && fallback.forecast_t_per_ha != null) {
+          summaryTxt += ' · остальные субъекты — прогноз по стране '
+            + fallback.forecast_t_per_ha.toFixed(2) + ' т/га';
+        }
       }
       el.innerHTML = '<b>Модель:</b> ' + esc(modelTxt)
         + (summaryTxt ? '<br>' + esc(summaryTxt) : '');
@@ -1526,9 +1531,12 @@
       var mv = (fc.model && fc.model.version) ? yieldModelLabel(fc.model.version) : '';
       var rmse = (fc.model && fc.model.rmse_cv_t_per_ha != null)
         ? ' · RMSE ±' + fc.model.rmse_cv_t_per_ha.toFixed(2) : '';
+      // Субъект, которому поправка модели не применена: на его истории
+      // модель не точнее тренда — показываем тренд, без RMSE модели.
+      if (!fc.country && fc.model_used === false) { mv = 'тренд субъекта'; rmse = ''; }
       return title
         + '<br><span style="font-size:13px;"><b>' + val + ' т/га</b>' + ci + '</span>'
-        + (fc.country ? '<br><span style="color:#888; font-size:11px;">Прогноз по стране (' + esc(fc.country_name || fc.country) + ') — по субъектам этих данных нет.</span>' : '')
+        + (fc.country ? '<br><span style="color:#888; font-size:11px;">Прогноз по стране (' + esc(fc.country_name || fc.country) + ') — статистики урожайности по этому субъекту нет или её мало.</span>' : '')
         + (base != null ? '<br><span style="color:#666; font-size:11px;">Базовая линия: ' + base + ' т/га' + anom + '</span>' : '')
         + '<br><span style="color:#888; font-size:11px;">Год: ' + fc.year + ' · ' + esc(mv) + rmse + '</span>';
     }
@@ -1595,6 +1603,8 @@
               forecastPayload.forecasts.forEach(function (fc) {
                 if (fc && fc.region_id != null) yieldForecastById[fc.region_id] = fc;
               });
+              // Субъекты без собственного прогноза — по страновому.
+              countryForecast = forecastPayload.country_forecast || null;
             }
             yieldModelMeta = forecastPayload.model || null;
           } else {
@@ -1645,9 +1655,10 @@
     }
     var _yieldNote = document.getElementById('agro-yield-footnote');
     if (COUNTRY !== 'RU' && _yieldNote) {
-      _yieldNote.textContent = 'Факт — FAOSTAT. Прогноз — тренд урожайности страны '
-        + 'с поправкой по погоде (ERA5-Land), если на прошлых годах она точнее '
-        + 'тренда. Данных по субъектам этой страны нет — единый прогноз.';
+      _yieldNote.textContent = 'Прогноз — тренд урожайности с поправкой по погоде '
+        + '(ERA5-Land), если на прошлых годах она точнее тренда. Где есть '
+        + 'официальная статистика по субъектам — прогноз свой у каждого субъекта; '
+        + 'у остальных — единый прогноз по стране (факт — FAOSTAT).';
     }
 
     /* ── Checkbox: Границы угодий (MVT) ────────── */

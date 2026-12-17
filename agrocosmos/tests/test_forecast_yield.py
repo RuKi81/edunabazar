@@ -290,3 +290,148 @@ class SharedHelpersTests(SimpleTestCase):
         self.assertLessEqual(WEATHER_START, date(YEAR - 1, 9, 1))
         self.assertGreaterEqual(WEATHER_END, date(YEAR, 9, 30))
         self.assertEqual(FLAT['precip_mm'], 1.0)
+
+
+class RegionGateTests(SimpleTestCase):
+    """Правило точности по субъектам (прогноз по субъектам других стран)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        full, cls.series, cls.weather = _synthetic_weather()
+        # Субъект 1 — «орошаемый»: урожайность от погоды не зависит.
+        rng = np.random.default_rng(5)
+        full[1] = {y: 4.0 + 0.02 * (y - 2000) + rng.normal(scale=0.4) for y in full[1]}
+        # Субъект 2 — молодой: истории мало, судить о модели нельзя.
+        full[2] = {y: v for y, v in full[2].items() if y >= 2012}
+        cls.facts = {rid: {y: v for y, v in by_year.items() if y < YEAR}
+                     for rid, by_year in full.items()}
+
+    def _run(self, **options):
+        return build_forecast(
+            self.facts, self.series, self.weather, YEAR, date(YEAR, 9, 1), **options)
+
+    def test_gate_leaves_trend_where_model_is_not_better(self):
+        run = self._run(use_ndvi=False, gate_by_region=True)
+        self.assertEqual(run.method, WEATHER)   # NDVI не используется и в сентябре
+        by_region = {f.region_id: f for f in run.forecasts}
+        for rid in (1, 2):
+            self.assertFalse(by_region[rid].model_used)
+            self.assertEqual(by_region[rid].forecast, by_region[rid].trend)
+            self.assertEqual(by_region[rid].features, {})
+        self.assertLess(run.region_skills[1], 2.0)
+        self.assertNotIn(2, run.region_skills)
+        for rid in range(3, 13):
+            self.assertTrue(by_region[rid].model_used)
+            self.assertGreater(run.region_skills[rid], 2.0)
+            self.assertIn('w_precip_spring', by_region[rid].features)
+        # Интервал «орошаемого» субъекта — по ошибкам тренда: шире модельного.
+        width = {rid: f.ci_upper - f.ci_lower for rid, f in by_region.items()}
+        self.assertGreater(width[1], width[3])
+
+    def test_without_gate_model_is_applied_to_all(self):
+        run = self._run()
+        self.assertEqual(run.method, WEATHER_NDVI)
+        self.assertTrue(all(f.model_used for f in run.forecasts))
+        self.assertEqual(run.region_skills, {})
+
+
+class ForeignRegionsTests(TestCase):
+    """Прогноз по субъектам другой страны: команда и API."""
+
+    @classmethod
+    def setUpTestData(cls):
+        full, series, weather = _synthetic_weather(n_regions=10)
+        rng = np.random.default_rng(5)
+        full[1] = {y: 4.0 + 0.02 * (y - 2000) + rng.normal(scale=0.4) for y in full[1]}
+        cls.ru = Region.objects.create(name='Регион РФ', code='ru1', geom=_mpoly())
+        regions = [
+            Region.objects.create(name=f'Область {i}', code=f'kz{i}', country='KZ', geom=_mpoly())
+            for i in sorted(full)
+        ]
+        # Субъект без статистики урожайности — остаётся на страновом прогнозе.
+        cls.no_stat = Region.objects.create(name='Алматы', code='kz-a', country='KZ', geom=_mpoly())
+        ids = {old: region.pk for old, region in zip(sorted(full), regions)}
+        cls.regions = regions
+        cls.facts = {ids[rid]: {y: v for y, v in by_year.items() if y < YEAR}
+                     for rid, by_year in full.items()}
+        cls.weather = {ids[rid]: w for rid, w in weather.items()}
+
+    def _run(self, *args, facts=None):
+        out = io.StringIO()
+        with patch('agrocosmos.services.yield_forecast.load_facts',
+                   return_value=self.facts if facts is None else facts), \
+                patch('agrocosmos.services.yield_forecast.load_ndvi_series', return_value={}), \
+                patch('agrocosmos.services.yield_forecast.load_weather', return_value=self.weather):
+            call_command('forecast_yield', '--crop', 'grains_total', '--year', str(YEAR),
+                         '--date', f'{YEAR}-09-01', *args, stdout=out)
+        return out.getvalue()
+
+    def _model(self, **kwargs):
+        return YieldForecastModel.objects.create(
+            crop=YieldCrop.GRAINS_TOTAL, coefficients={}, intercept=0.0, feature_names=[],
+            feature_scaler={}, r2_train=0, r2_cv=0, rmse_cv=0.5, rmse_pct=15, n_samples=1,
+            train_years=[], residuals_cv=[], is_production=True, **kwargs,
+        )
+
+    def _api(self, **params):
+        return self.client.get(
+            '/agrocosmos/api/yield/forecast/', {'year': YEAR, 'crop': 'grains_total', **params},
+        ).json()
+
+    def test_country_run_keeps_models_of_other_countries(self):
+        ru_model = self._model(scope='national', model_version='weather_v1')
+        out = self._run('--country', 'kz')
+        self.assertIn('grains_total, KZ', out)
+        self.assertIn('С поправкой модели: 9; по тренду субъекта', out)
+        ru_model.refresh_from_db()
+        self.assertTrue(ru_model.is_production)
+        kz_model = YieldForecastModel.objects.exclude(pk=ru_model.pk).get()
+        self.assertEqual(kz_model.diagnostics['country'], 'KZ')
+        self.assertEqual(kz_model.diagnostics['trend_only_regions'], [self.regions[0].pk])
+        self.assertEqual(kz_model.model_version, 'weather_v1')
+        # Повторный расчёт страны заменяет только её модель.
+        self._run('--country', 'KZ')
+        ru_model.refresh_from_db()
+        self.assertTrue(ru_model.is_production)
+        self.assertEqual(YieldForecastModel.objects.filter(is_production=True).count(), 2)
+
+    def test_mixed_scopes_rejected(self):
+        from django.core.management.base import CommandError
+        for args in (('--country', 'KZ', '--country-level'), ('--countries', 'KZ')):
+            with self.assertRaises(CommandError):
+                self._run(*args)
+
+    def test_api_regions_with_country_fallback(self):
+        self._run('--country', 'KZ')
+        countries_model = self._model(
+            scope=YieldForecastModel.Scope.COUNTRIES, model_version='country_pooled_v1',
+            diagnostics={'skills': {'KZ': 20.0},
+                         'country_baselines': {'KZ': {'intercept': 1.2, 'slope': 0.0}}},
+        )
+        YieldForecast.objects.create(
+            country='KZ', year=YEAR, crop=YieldCrop.GRAINS_TOTAL, forecasted_at=date(YEAR, 9, 1),
+            season_progress=1.0, forecast_t_per_ha=1.1, ci_lower=0.9, ci_upper=1.3,
+            features_used={}, model=countries_model, is_latest=True,
+        )
+        data = self._api(country='KZ')
+        self.assertEqual(data['scope'], 'region')
+        self.assertEqual(len(data['forecasts']), 10)
+        self.assertEqual(data['model']['version'], 'weather_v1')
+        by_region = {fc['region_id']: fc for fc in data['forecasts']}
+        self.assertNotIn(self.no_stat.pk, by_region)
+        trend_only = by_region[self.regions[0].pk]
+        self.assertFalse(trend_only['model_used'])
+        self.assertEqual(trend_only['forecast_t_per_ha'], trend_only['baseline_t_per_ha'])
+        self.assertTrue(by_region[self.regions[1].pk]['model_used'])
+        fallback = data['country_forecast']
+        self.assertEqual((fallback['country'], fallback['forecast_t_per_ha']), ('KZ', 1.1))
+        self.assertTrue(fallback['model_used'])
+        # Культура без регионального прогноза — прежний страновой ответ.
+        self.assertEqual(self._api(country='KZ', crop='wheat')['scope'], 'country')
+
+    def test_api_default_scope_has_only_russian_regions(self):
+        self._run('--country', 'KZ')
+        data = self._api()
+        self.assertEqual((data['scope'], data['forecasts'], data['model']), ('region', [], None))
+        self.assertIsNone(data['country_forecast'])

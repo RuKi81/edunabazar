@@ -29,6 +29,7 @@ from ..models import (
     CropYieldStat, Region, YieldCrop, YieldForecast, YieldForecastModel,
 )
 from ..services.countries import DEFAULT_COUNTRY, get_country
+from ..services.yield_forecast import production_models
 from ._helpers import _safe_round, rate_limit
 from .geojson import _conditional_json
 
@@ -128,6 +129,35 @@ def _resolve_baseline(
         return None
 
 
+def _with_baseline(f: YieldForecast, baseline_cache: dict) -> dict[str, Any]:
+    d = _forecast_dict(f)
+    bl = _resolve_baseline(f, baseline_cache)
+    if bl is not None:
+        d['baseline_t_per_ha'] = round(bl, 2)
+        d['anomaly_t_per_ha'] = round(f.forecast_t_per_ha - bl, 2)
+    return d
+
+
+def _region_row(f: YieldForecast, baseline_cache: dict) -> dict[str, Any]:
+    """Прогноз субъекта; ``model_used`` — применена ли поправка модели."""
+    d = _with_baseline(f, baseline_cache)
+    diag = f.model.diagnostics or {}
+    d['model_used'] = (
+        diag.get('method') != 'trend'
+        and f.region_id not in (diag.get('trend_only_regions') or [])
+    )
+    return d
+
+
+def _country_row(f: YieldForecast, baseline_cache: dict) -> dict[str, Any]:
+    """Страновой прогноз с навыком модели из ``diagnostics['skills']``."""
+    d = _with_baseline(f, baseline_cache)
+    skill = ((f.model.diagnostics or {}).get('skills') or {}).get(f.country)
+    d['skill_pct'] = _safe_round(skill, 1)
+    d['model_used'] = bool(skill is not None and skill >= 2.0)
+    return d
+
+
 # ── 1. Список прогнозов на год ───────────────────────────────────────
 @rate_limit('60/m')
 def api_yield_forecast(request: HttpRequest) -> JsonResponse:
@@ -149,56 +179,38 @@ def api_yield_forecast(request: HttpRequest) -> JsonResponse:
     if crop is None:
         return JsonResponse({'ok': False, 'error': 'invalid crop'}, status=400)
 
-    # По России — прогнозы субъектов; по остальным странам — один страновой
-    # прогноз (региональных эталонов у других стран нет, scope=country).
+    # По субъектам — там, где есть региональный эталон (Россия, Казахстан);
+    # у остальных субъектов и стран — единый страновой прогноз.
     country = get_country(request.GET.get('country'))
-    if country.code == DEFAULT_COUNTRY:
-        qs = (
-            YieldForecast.objects
-            .filter(year=year, crop=crop, is_latest=True, region__isnull=False)
-            .select_related('region', 'model')
-            .order_by('region__name')
-        )
-        scope = 'region'
-        model_scope = {'scope': 'national', 'region__isnull': True}
-    else:
-        qs = (
+    baseline_cache: dict[int, dict] = {}
+    forecasts_raw = list(
+        YieldForecast.objects
+        .filter(year=year, crop=crop, is_latest=True, region__country=country.code)
+        .select_related('region', 'model')
+        .order_by('region__name')
+    )
+    forecasts = [_region_row(f, baseline_cache) for f in forecasts_raw]
+    country_row, country_raw = None, None
+    if country.code != DEFAULT_COUNTRY:
+        country_raw = (
             YieldForecast.objects
             .filter(year=year, crop=crop, is_latest=True, country=country.code)
-            .select_related('model')
+            .select_related('model').first()
         )
+        country_row = _country_row(country_raw, baseline_cache) if country_raw else None
+    scope = 'region'
+    active_model = next(iter(production_models(crop, country.code)), None)
+    if not forecasts and country.code != DEFAULT_COUNTRY:
+        # Региональных прогнозов нет — одна строка на всю страну.
         scope = 'country'
-        model_scope = {
-            'scope': YieldForecastModel.Scope.COUNTRIES, 'region__isnull': True,
-        }
-    forecasts_raw = list(qs)
-
-    # Один проход — собираем dict + baseline; для стран — навык модели
-    # из diagnostics['skills'] (применилась ли погодная поправка).
-    baseline_cache: dict[int, dict] = {}
-    forecasts: list[dict] = []
-    for f in forecasts_raw:
-        d = _forecast_dict(f)
-        bl = _resolve_baseline(f, baseline_cache)
-        if bl is not None:
-            d['baseline_t_per_ha'] = round(bl, 2)
-            d['anomaly_t_per_ha'] = round(f.forecast_t_per_ha - bl, 2)
-        if f.country:
-            skills = (f.model.diagnostics or {}).get('skills') or {}
-            skill = skills.get(f.country)
-            d['skill_pct'] = _safe_round(skill, 1)
-            d['model_used'] = bool(
-                skill is not None and skill >= 2.0
-            )
-        forecasts.append(d)
-
-    # Активная модель для информации.
-    active_model = (
-        YieldForecastModel.objects
-        .filter(crop=crop, is_production=True, **model_scope)
-        .order_by('-trained_at')
-        .first()
-    )
+        forecasts = [country_row] if country_row else []
+        forecasts_raw = [country_raw] if country_raw else []
+        active_model = (
+            YieldForecastModel.objects
+            .filter(crop=crop, is_production=True, region__isnull=True,
+                    scope=YieldForecastModel.Scope.COUNTRIES)
+            .order_by('-trained_at').first()
+        )
 
     # Сводка для UI (для отображения над картой).
     if forecasts:
@@ -220,6 +232,8 @@ def api_yield_forecast(request: HttpRequest) -> JsonResponse:
         'model': _model_dict(active_model) if active_model else None,
         'summary': summary,
         'forecasts': forecasts,
+        # Запасной прогноз для субъектов без собственного (не Россия).
+        'country_forecast': country_row if scope == 'region' else None,
     }
 
     # ETag по composite-ключу: год+crop+max(forecasted_at)+model_id.
@@ -227,7 +241,8 @@ def api_yield_forecast(request: HttpRequest) -> JsonResponse:
         (f.forecasted_at for f in forecasts_raw if f.forecasted_at),
         default=None,
     )
-    etag = 'W/"yf-v1-{y}-{c}-{n}-{d}-{m}"'.format(
+    etag = 'W/"yf-v2-{cc}-{cf}-{y}-{c}-{n}-{d}-{m}"'.format(
+        cc=country.code, cf=country_raw.pk if country_raw else 0,
         y=year, c=crop, n=len(forecasts),
         d=last_at.isoformat() if last_at else 'none',
         m=active_model.id if active_model else 0,
@@ -312,12 +327,7 @@ def api_yield_forecast_region(
         forecasts.append(d)
 
     # Активная модель для контекста.
-    active_model = (
-        YieldForecastModel.objects
-        .filter(scope='national', region__isnull=True, crop=crop, is_production=True)
-        .order_by('-trained_at')
-        .first()
-    )
+    active_model = next(iter(production_models(crop, region.country)), None)
 
     payload = {
         'ok': True,
