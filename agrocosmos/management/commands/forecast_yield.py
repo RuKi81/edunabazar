@@ -31,7 +31,9 @@ from django.db import transaction
 from agrocosmos.management.commands.compute_yield_features import (
     CROP_TO_NDVI_FILTER,
 )
-from agrocosmos.models import YieldCrop, YieldForecast, YieldForecastModel
+from agrocosmos.models import (
+    Region, YieldCrop, YieldForecast, YieldForecastModel,
+)
 from agrocosmos.services.yield_backtest import SEASON_END
 from agrocosmos.services.yield_features import SEASON_DOY_END, SEASON_DOY_START
 from agrocosmos.services.countries import COUNTRIES, DEFAULT_COUNTRY
@@ -145,6 +147,21 @@ class Command(BaseCommand):
                     f'  С поправкой модели: {len(values) - by_trend}; по тренду субъекта '
                     f'(модель на его истории не точнее или истории мало): {by_trend}'
                 )
+            if run.country != DEFAULT_COUNTRY:
+                self._print_regions(run)
+
+    def _print_regions(self, run) -> None:
+        """Прогнозы по субъектам — у других стран их немного."""
+        names = dict(Region.objects.filter(
+            pk__in=[f.region_id for f in run.forecasts]).values_list('pk', 'name'))
+        for f in sorted(run.forecasts, key=lambda f: names.get(f.region_id, '')):
+            skill = run.region_skills.get(f.region_id)
+            self.stdout.write(
+                f'    {names.get(f.region_id, f.region_id)}: {f.forecast:.2f} т/га '
+                f'[{f.ci_lower:.2f}; {f.ci_upper:.2f}], тренд {f.trend:.2f}; '
+                f'{"погода" if f.model_used else "тренд субъекта"}, навык на прошлых годах '
+                f'{"нет" if skill is None else f"{skill:+.1f} %"}'
+            )
 
     @staticmethod
     def _season_end_saved(run, crop) -> bool:

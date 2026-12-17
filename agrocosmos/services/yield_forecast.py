@@ -18,7 +18,11 @@
 а эталон неоднороден (орошаемый юг Казахстана от погоды не зависит),
 поэтому модель — только погодная, и правило точности применяется к
 каждому субъекту отдельно: где на его истории модель не точнее тренда
-или истории мало, остаётся тренд субъекта.
+или истории мало, остаётся тренд субъекта. Точность субъекта считается
+только по прошлым годам (walk-forward): на 20–30 годах одного субъекта
+оценка «по всем остальным годам» слишком оптимистична. Прогноз с поправкой
+не опускается ниже наименьшей урожайности, которая у субъекта уже была, и
+не поднимается над трендом больше, чем в его лучший год.
 """
 from __future__ import annotations
 
@@ -195,9 +199,40 @@ def region_skills(chosen: Optional[dict]) -> dict[int, float]:
     return out
 
 
+def _gate_skills(X_weather, regions, years, anomaly) -> dict[int, float]:
+    """Точность погодной модели по субъектам — только по прошлым годам."""
+    pred = predict_out_of_sample(
+        X_weather, anomaly, years, scheme='walk-forward', groups=regions, fit_intercept=False,
+    )
+    ok = ~np.isnan(pred)
+    return region_skills({
+        'regions': regions[ok], 'anomaly': anomaly[ok], 'residuals': (anomaly - pred)[ok],
+    })
+
+
+def _history_limits(facts, year: int, history: list) -> dict[int, tuple[float, float]]:
+    """Пределы прогноза с поправкой по истории субъекта:
+    ``(наименьшая урожайность, наибольшее превышение тренда)``.
+
+    Потолок задан от тренда, а не от рекордной урожайности: при растущем
+    тренде новый рекорд — обычное дело.
+    """
+    excess: dict[int, float] = {}
+    for region_id, _, actual, trend in history:
+        excess[region_id] = max(excess.get(region_id, 0.0), actual - trend)
+    return {
+        region_id: (min(v for y, v in facts[region_id].items() if y < year), highest)
+        for region_id, highest in excess.items()
+    }
+
+
 def _target_forecasts(method, rows, n_history, trend, correction, completeness,
-                      model_bounds, trend_bounds, trend_only, features) -> list:
-    """Прогнозы субъектов на год прогноза (выборки после истории)."""
+                      model_bounds, trend_bounds, trend_only, features, limits) -> list:
+    """Прогнозы субъектов на год прогноза (выборки после истории).
+
+    ``limits`` — пределы прогноза с поправкой по субъектам, см.
+    ``_history_limits`` (пусто — без пределов); сам тренд не обрезается.
+    """
     regions = [row[0] for row in rows]
     forecasts = []
     for i in range(n_history, len(rows)):
@@ -205,6 +240,9 @@ def _target_forecasts(method, rows, n_history, trend, correction, completeness,
         by_model = method != TREND and int(regions[i]) not in trend_only
         q_low, q_high = (b[k] for b in (model_bounds if by_model else trend_bounds))
         value = max(float(trend[i] + (correction[i] if by_model else 0.0)), 0.0)
+        if by_model and int(regions[i]) in limits:
+            lowest, excess = limits[int(regions[i])]
+            value = min(max(value, min(lowest, float(trend[i]))), float(trend[i]) + excess)
         used = {}
         if by_model:
             used.update(features[0][i] or {})
@@ -351,7 +389,8 @@ def build_forecast(
 
     skills, trend_only = {}, set()
     if gate_by_region and method != TREND:
-        skills = region_skills(chosen)
+        skills = _gate_skills(
+            weather_matrix[1][past], regions[past], years[past], anomaly[past])
         trend_only = {
             int(r) for r in regions[~past] if skills.get(int(r), -np.inf) < MIN_SKILL_PCT
         }
@@ -361,6 +400,7 @@ def build_forecast(
         # Интервал прогноза по тренду — по ошибкам тренда, а не модели.
         interval_bounds(anomaly[past], trend[past], trend[~past]),
         trend_only, (weather_features, ndvi_features),
+        _history_limits(facts, year, history) if gate_by_region else {},
     )
     return ForecastRun(
         year=year, forecast_date=forecast_date, cutoff=cutoff, method=method,

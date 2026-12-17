@@ -384,6 +384,8 @@ class ForeignRegionsTests(TestCase):
         out = self._run('--country', 'kz')
         self.assertIn('grains_total, KZ', out)
         self.assertIn('С поправкой модели: 9; по тренду субъекта', out)
+        self.assertIn('Область 1: ', out)
+        self.assertIn('тренд субъекта, навык на прошлых годах', out)
         ru_model.refresh_from_db()
         self.assertTrue(ru_model.is_production)
         kz_model = YieldForecastModel.objects.exclude(pk=ru_model.pk).get()
@@ -435,3 +437,28 @@ class ForeignRegionsTests(TestCase):
         data = self._api()
         self.assertEqual((data['scope'], data['forecasts'], data['model']), ('region', [], None))
         self.assertIsNone(data['country_forecast'])
+
+
+class RegionLimitsTests(SimpleTestCase):
+    """Прогноз с поправкой не выходит за пределы истории субъекта."""
+
+    def test_forecast_is_kept_within_region_history(self):
+        full, series, weather = _synthetic_weather()
+        facts = {rid: {y: v for y, v in by_year.items() if y < YEAR}
+                 for rid, by_year in full.items()}
+        # Небывало сухая весна в субъекте 3: модель уводит прогноз ниже минимума.
+        _set(weather[3], 'precip_mm', date(YEAR, 4, 1), date(YEAR, 5, 31), 0.0)
+        free = build_forecast(facts, series, weather, YEAR, date(YEAR, 7, 1))
+        limited = build_forecast(
+            facts, series, weather, YEAR, date(YEAR, 7, 1), gate_by_region=True)
+        lowest = min(facts[3].values())
+        value_free, value_limited = (
+            next(f.forecast for f in run.forecasts if f.region_id == 3)
+            for run in (free, limited)
+        )
+        self.assertLess(value_free, lowest)
+        self.assertEqual(value_limited, lowest)
+        # Остальные субъекты пределы не задевают.
+        others = [(a.forecast, b.forecast) for a, b in zip(free.forecasts, limited.forecasts)
+                  if a.region_id != 3]
+        self.assertTrue(all(abs(a - b) < 1e-9 for a, b in others))
