@@ -20,7 +20,9 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
+
+from agrocosmos.services.countries import COUNTRIES, DEFAULT_COUNTRY
 
 from agrocosmos.management.commands.compute_yield_features import (
     CROP_TO_NDVI_FILTER,
@@ -109,17 +111,27 @@ class Command(BaseCommand):
                  '(только с --country-level; по умолчанию 3 2 1 0)',
         )
         parser.add_argument(
+            '--country', type=str.upper, choices=[c.code for c in COUNTRIES],
+            default=None, help='Страна регионального бэктеста (по умолчанию RU)',
+        )
+        parser.add_argument(
             '--countries', nargs='+', default=None,
             help='Ограничить бэктест странами (KZ EG …; только с --country-level)',
         )
 
     def handle(self, *args, **opts):
+        if opts['country_level'] and opts['country'] is not None:
+            raise CommandError('--country предназначен для регионального режима; используйте --countries')
+        if not opts['country_level'] and opts['countries']:
+            raise CommandError('--countries требует --country-level; для регионов используйте --country')
         crop = opts['crop']
         if opts['country_level']:
             self._handle_country(crop, opts)
             return
+        country = opts['country'] or DEFAULT_COUNTRY
         result = run_backtest(
             crop,
+            country=country,
             crop_type=CROP_TO_NDVI_FILTER.get(crop, 'arable'),
             cutoffs=opts['cutoffs'],
             scheme=opts['scheme'],
@@ -128,7 +140,7 @@ class Command(BaseCommand):
         )
 
         self.stdout.write(self.style.MIGRATE_HEADING(
-            f'═══ Бэктест прогноза урожайности: {crop} ═══'
+            f'═══ Бэктест прогноза урожайности: {crop}, {country} ═══'
         ))
         if not result['n_regions']:
             self.stdout.write(self.style.ERROR(

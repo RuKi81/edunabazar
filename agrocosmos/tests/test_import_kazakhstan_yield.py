@@ -156,6 +156,9 @@ class MatchRegionTests(TestCase):
         self.assertEqual(match_region('astana', regions), 2)
         self.assertIsNone(match_region('sko', regions))
 
+    def test_akmola_never_matches_north_kazakhstan(self):
+        self.assertIsNone(match_region('akmola', {'Северо-Казахстанская область': 96}))
+
     def test_norm(self):
         self.assertEqual(_norm('Акмолинская область'), 'акмолинская')
         self.assertEqual(_norm('Almaty Oblysy'), 'almaty')

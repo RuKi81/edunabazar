@@ -61,7 +61,7 @@ SLUGS = {
 # slug → возможные варианты Region.name в нашей БД (нижний регистр,
 # без слов «область/region/oblysy»). OSM-имена могут быть kz/en.
 ALIASES = {
-    'akmola': ('акмолинская', 'aqmola', 'akmola', 'северо-казахстан'),
+    'akmola': ('акмолинская', 'aqmola', 'akmola'),
     'aktobe': ('актюбинская', 'aqtobe', 'aktobe'),
     'almatyobl': ('алматинская', 'almaty oblysy', 'almaty region'),
     'almaty': ('алматы', 'almaty'),

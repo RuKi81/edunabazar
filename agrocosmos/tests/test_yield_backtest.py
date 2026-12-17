@@ -830,6 +830,21 @@ class BacktestCommandTests(TestCase):
         self.assertEqual(result['ndvi_all_years'], [2020, 2024])
         self.assertGreater(_variant(result, SEASON_END)['skill_pct'], 30.0)
 
+    def test_kazakhstan_scope(self):
+        result = run_backtest(YieldCrop.GRAINS_TOTAL, country='KZ')
+        self.assertEqual(result['n_regions'], 1)
+        self.assertEqual(result['fact_years'], [2010, 2023])
+        out = self._run('--country', 'kz', '--scheme', 'walk-forward')
+        self.assertIn('grains_total, KZ', out)
+        self.assertIn('Субъектов с фактом: 1,', out)
+        self.assertFalse(YieldForecast.objects.exists())
+
+    def test_rejects_mixed_country_scopes(self):
+        from django.core.management.base import CommandError
+        for args in (('--country', 'KZ', '--country-level'), ('--countries', 'KZ')):
+            with self.assertRaises(CommandError):
+                self._run(*args)
+
     def test_command_prints_table_and_writes_nothing(self):
         out = self._run()
         self.assertIn('grains_total', out)
