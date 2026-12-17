@@ -14,6 +14,7 @@ from ..services.countries import (
     ALL_COUNTRIES, COUNTRIES, DEFAULT_COUNTRY, Country, get_country,
     normalize_country,
 )
+from ..services.yield_country import HARVEST_MONTH
 from ._helpers import MODIS_SATELLITES, RASTER_SATELLITES
 
 
@@ -201,6 +202,8 @@ def _country_context(country: Country) -> dict:
     return {
         'countries': countries,
         'country': country,
+        # Страны со страновым прогнозом урожайности (уборочные месяцы заданы).
+        'yield_countries': sorted(HARVEST_MONTH),
         # JSON, not a template float: l10n would print «43,0».
         'country_bounds': json.dumps(country.bounds),
     }

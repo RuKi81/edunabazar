@@ -191,3 +191,68 @@ class CountryForecastTests(TestCase):
         text = out.getvalue()
         self.assertIn('Бэктест странового прогноза', text)
         self.assertIn('KZ:', text)
+
+
+class CountryForecastApiTests(TestCase):
+    """API ``api/yield/forecast/?country=<cc>`` — страновой scope."""
+
+    @classmethod
+    def setUpTestData(cls):
+        facts, weather = _synthetic_countries()
+        facts = {cc: {y: v for y, v in hist.items() if y < YEAR}
+                 for cc, hist in facts.items()}
+        p_facts, p_bounds, p_weather = _loaders(facts, weather)
+        with p_facts, p_bounds, p_weather:
+            call_command(
+                'forecast_yield', '--country-level', '--crop', 'grains_total',
+                '--year', str(YEAR), '--date', f'{YEAR}-09-15',
+                stdout=io.StringIO(),
+            )
+
+    def test_country_scope(self):
+        r = self.client.get(
+            '/agrocosmos/api/yield/forecast/',
+            {'year': YEAR, 'crop': 'grains_total', 'country': 'KZ'},
+        )
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['scope'], 'country')
+        self.assertEqual(len(data['forecasts']), 1)
+        fc = data['forecasts'][0]
+        self.assertEqual(fc['country'], 'KZ')
+        self.assertEqual(fc['country_name'], 'Казахстан')
+        self.assertIsNone(fc['region_id'])
+        self.assertTrue(fc['model_used'])
+        self.assertGreater(fc['skill_pct'], 15.0)
+        self.assertGreater(fc['forecast_t_per_ha'], 0)
+        self.assertLess(fc['ci_lower'], fc['ci_upper'])
+        self.assertEqual(
+            data['model']['scope'], YieldForecastModel.Scope.COUNTRIES,
+        )
+
+    def test_trend_only_country(self):
+        r = self.client.get(
+            '/agrocosmos/api/yield/forecast/',
+            {'year': YEAR, 'crop': 'grains_total', 'country': 'EG'},
+        )
+        data = r.json()
+        self.assertEqual(data['scope'], 'country')
+        fc = data['forecasts'][0]
+        self.assertFalse(fc['model_used'])
+        self.assertAlmostEqual(
+            fc['forecast_t_per_ha'], fc['baseline_t_per_ha'], places=2,
+        )
+
+    def test_ru_default_scope_unchanged(self):
+        r = self.client.get(
+            '/agrocosmos/api/yield/forecast/',
+            {'year': YEAR, 'crop': 'grains_total'},
+        )
+        data = r.json()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['scope'], 'region')
+        # Страновые прогнозы не должны пролезать в региональный ответ.
+        self.assertTrue(all(
+            fc['country'] is None for fc in data['forecasts']
+        ))

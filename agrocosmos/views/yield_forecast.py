@@ -28,6 +28,7 @@ from django.http import HttpRequest, JsonResponse
 from ..models import (
     CropYieldStat, Region, YieldCrop, YieldForecast, YieldForecastModel,
 )
+from ..services.countries import DEFAULT_COUNTRY, get_country
 from ._helpers import _safe_round, rate_limit
 from .geojson import _conditional_json
 
@@ -83,6 +84,8 @@ def _forecast_dict(
         'region_code': f.region.code if f.region_id else None,
         'district_id': f.district_id,
         'district_name': f.district.name if f.district_id else None,
+        'country': f.country,
+        'country_name': get_country(f.country).name if f.country else None,
         'year': f.year,
         'crop': f.crop,
         'forecast_t_per_ha': _safe_round(f.forecast_t_per_ha, 2),
@@ -107,13 +110,16 @@ def _resolve_baseline(
     """Подсчёт baseline для (region, year) из ``model.diagnostics``.
 
     Кэшируем dict baselines по model_id чтобы не парсить JSON на каждой
-    записи.
+    записи. Для страновых прогнозов — ``country_baselines`` по коду страны.
     """
-    diag = baseline_cache.get(f.model_id)
+    key = 'country_baselines' if f.country else 'regional_baselines'
+    diag = baseline_cache.get((f.model_id, key))
     if diag is None:
-        diag = (f.model.diagnostics or {}).get('regional_baselines') or {}
-        baseline_cache[f.model_id] = diag
-    bl = diag.get(str(f.region_id)) or diag.get(f.region_id)
+        diag = (f.model.diagnostics or {}).get(key) or {}
+        baseline_cache[(f.model_id, key)] = diag
+    bl = diag.get(f.country) if f.country else (
+        diag.get(str(f.region_id)) or diag.get(f.region_id)
+    )
     if not bl:
         return None
     try:
@@ -143,15 +149,32 @@ def api_yield_forecast(request: HttpRequest) -> JsonResponse:
     if crop is None:
         return JsonResponse({'ok': False, 'error': 'invalid crop'}, status=400)
 
-    qs = (
-        YieldForecast.objects
-        .filter(year=year, crop=crop, is_latest=True, region__isnull=False)
-        .select_related('region', 'model')
-        .order_by('region__name')
-    )
+    # По России — прогнозы субъектов; по остальным странам — один страновой
+    # прогноз (региональных эталонов у других стран нет, scope=country).
+    country = get_country(request.GET.get('country'))
+    if country.code == DEFAULT_COUNTRY:
+        qs = (
+            YieldForecast.objects
+            .filter(year=year, crop=crop, is_latest=True, region__isnull=False)
+            .select_related('region', 'model')
+            .order_by('region__name')
+        )
+        scope = 'region'
+        model_scope = {'scope': 'national', 'region__isnull': True}
+    else:
+        qs = (
+            YieldForecast.objects
+            .filter(year=year, crop=crop, is_latest=True, country=country.code)
+            .select_related('model')
+        )
+        scope = 'country'
+        model_scope = {
+            'scope': YieldForecastModel.Scope.COUNTRIES, 'region__isnull': True,
+        }
     forecasts_raw = list(qs)
 
-    # Один проход — собираем dict + baseline.
+    # Один проход — собираем dict + baseline; для стран — навык модели
+    # из diagnostics['skills'] (применилась ли погодная поправка).
     baseline_cache: dict[int, dict] = {}
     forecasts: list[dict] = []
     for f in forecasts_raw:
@@ -160,12 +183,19 @@ def api_yield_forecast(request: HttpRequest) -> JsonResponse:
         if bl is not None:
             d['baseline_t_per_ha'] = round(bl, 2)
             d['anomaly_t_per_ha'] = round(f.forecast_t_per_ha - bl, 2)
+        if f.country:
+            skills = (f.model.diagnostics or {}).get('skills') or {}
+            skill = skills.get(f.country)
+            d['skill_pct'] = _safe_round(skill, 1)
+            d['model_used'] = bool(
+                skill is not None and skill >= 2.0
+            )
         forecasts.append(d)
 
     # Активная модель для информации.
     active_model = (
         YieldForecastModel.objects
-        .filter(scope='national', region__isnull=True, crop=crop, is_production=True)
+        .filter(crop=crop, is_production=True, **model_scope)
         .order_by('-trained_at')
         .first()
     )
@@ -186,6 +216,7 @@ def api_yield_forecast(request: HttpRequest) -> JsonResponse:
         'ok': True,
         'year': year,
         'crop': crop,
+        'scope': scope,
         'model': _model_dict(active_model) if active_model else None,
         'summary': summary,
         'forecasts': forecasts,

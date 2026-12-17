@@ -416,8 +416,8 @@
       <input type="checkbox" id="agro-toggle-farmlands" style="display:none" />
       {% endif %}
 
-      <!-- Yield forecast layer toggle (V1.5) — Rosstat data, Russia only -->
-      <div class="agro-cb-row" style="margin-bottom:2px;{% if country.code != 'RU' %} display:none;{% endif %}">
+      <!-- Yield forecast layer toggle — regional (RU) or country-level forecast -->
+      <div class="agro-cb-row" style="margin-bottom:2px;{% if country.code not in yield_countries %} display:none;{% endif %}">
         <label>
           <input type="checkbox" id="agro-toggle-yield" />
           <span style="font-size:11px;"><i class="material-icons" style="font-size:14px; vertical-align:-2px; color:#558B2F;">grain</i> Прогноз урожайности</span>
@@ -453,7 +453,7 @@
           <div><span style="display:inline-block; width:18px; height:12px; background:#d95f0e; vertical-align:middle; margin-right:4px;"></span> &lt; 1.0</div>
           <div><span style="display:inline-block; width:18px; height:12px; background:#bdbdbd; vertical-align:middle; margin-right:4px;"></span> нет прогноза</div>
         </div>
-        <div style="font-size:9px; color:#777; margin-top:6px; line-height:1.3;">
+        <div style="font-size:9px; color:#777; margin-top:6px; line-height:1.3;" id="agro-yield-footnote">
           Факт — Росстат (ЕМИСС). Прогноз — тренд урожайности субъекта; с июня с поправкой
           по погоде (ERA5-Land), с августа — по погоде и NDVI, если на прошлых годах это точнее тренда.
         </div>
@@ -1446,6 +1446,7 @@
      */
     var yieldLayer = null;
     var yieldForecastById = {};   // region_id -> forecast row
+    var countryForecast = null;   // единый прогноз по стране (scope='country')
     var yieldModelMeta = null;    // model metadata (shared across regions)
 
     // Sequential YlGn (cb-safe). Thresholds match the sidebar legend.
@@ -1467,7 +1468,8 @@
 
     var YIELD_MODEL_LABELS = {
       trend_v1: 'тренд', trivial_v1: 'тренд',
-      weather_v1: 'погода', weather_ndvi_v1: 'погода + NDVI'
+      weather_v1: 'погода', weather_ndvi_v1: 'погода + NDVI',
+      country_pooled_v1: 'погода по стране'
     };
     function yieldModelLabel(version) {
       return YIELD_MODEL_LABELS[version] || version || '—';
@@ -1490,7 +1492,16 @@
         modelTxt += ' (' + m.rmse_pct.toFixed(1) + '%)';
       }
       var summaryTxt = '';
-      if (s.n_regions != null) {
+      if (forecastPayload.scope === 'country') {
+        var cf = (forecastPayload.forecasts || [])[0];
+        if (cf && cf.forecast_t_per_ha != null) {
+          summaryTxt = 'Прогноз по стране: ' + cf.forecast_t_per_ha.toFixed(2)
+            + ' т/га'
+            + (cf.model_used === false ? ' (только тренд)' : '');
+        } else {
+          summaryTxt = 'Прогноза по стране пока нет';
+        }
+      } else if (s.n_regions != null) {
         summaryTxt = s.n_regions + ' регионов · ср. '
           + (s.mean_t_per_ha != null ? s.mean_t_per_ha.toFixed(2) : '—') + ' т/га';
       }
@@ -1517,6 +1528,7 @@
         ? ' · RMSE ±' + fc.model.rmse_cv_t_per_ha.toFixed(2) : '';
       return title
         + '<br><span style="font-size:13px;"><b>' + val + ' т/га</b>' + ci + '</span>'
+        + (fc.country ? '<br><span style="color:#888; font-size:11px;">Прогноз по стране (' + esc(fc.country_name || fc.country) + ') — по субъектам этих данных нет.</span>' : '')
         + (base != null ? '<br><span style="color:#666; font-size:11px;">Базовая линия: ' + base + ' т/га' + anom + '</span>' : '')
         + '<br><span style="color:#888; font-size:11px;">Год: ' + fc.year + ' · ' + esc(mv) + rmse + '</span>';
     }
@@ -1525,7 +1537,7 @@
       if (yieldLayer) { map.removeLayer(yieldLayer); yieldLayer = null; }
       yieldLayer = L.geoJSON(regionsFC, {
         style: function (f) {
-          var fc = yieldForecastById[(f.properties || {}).id];
+          var fc = yieldForecastById[(f.properties || {}).id] || countryForecast;
           var v = fc ? fc.forecast_t_per_ha : null;
           return {
             color: '#555', weight: 0.6,
@@ -1534,7 +1546,7 @@
         },
         onEachFeature: function (f, layer) {
           var props = f.properties || {};
-          var fc = yieldForecastById[props.id];
+          var fc = yieldForecastById[props.id] || countryForecast;
           layer.bindTooltip(props.name + (fc && fc.forecast_t_per_ha != null
             ? ' — ' + fc.forecast_t_per_ha.toFixed(2) + ' т/га' : ''),
             { sticky: true, direction: 'top' });
@@ -1554,7 +1566,8 @@
       var year = yearSel ? yearSel.value : '2026';
 
       setYieldLoader(true);
-      var regionsPromise = fetch('/agrocosmos/api/regions/')
+      var regionsPromise = fetch('/agrocosmos/api/regions/'
+        + (COUNTRY_QS ? '?' + COUNTRY_QS : ''))
         .then(function (r) { return r.json(); });
       // Cache-buster: forecasts могут пересчитываться чаще чем CF max-age
       // (1 ч). Без него после каждого ``predict_yield`` фронт продолжает
@@ -1564,6 +1577,7 @@
       var forecastPromise = fetch(
         '/agrocosmos/api/yield/forecast/?year=' + encodeURIComponent(year)
         + '&crop=' + encodeURIComponent(crop)
+        + (COUNTRY_QS ? '&' + COUNTRY_QS : '')
         + '&_=' + bust
       ).then(function (r) { return r.json(); });
 
@@ -1572,10 +1586,16 @@
           var regionsFC = results[0];
           var forecastPayload = results[1];
           yieldForecastById = {};
+          countryForecast = null;
           if (forecastPayload && forecastPayload.ok && forecastPayload.forecasts) {
-            forecastPayload.forecasts.forEach(function (fc) {
-              if (fc && fc.region_id != null) yieldForecastById[fc.region_id] = fc;
-            });
+            if (forecastPayload.scope === 'country') {
+              // Один прогноз на всю страну — одинаковая заливка субъектов.
+              countryForecast = forecastPayload.forecasts[0] || null;
+            } else {
+              forecastPayload.forecasts.forEach(function (fc) {
+                if (fc && fc.region_id != null) yieldForecastById[fc.region_id] = fc;
+              });
+            }
             yieldModelMeta = forecastPayload.model || null;
           } else {
             yieldModelMeta = null;
@@ -1601,6 +1621,7 @@
         if (controls) controls.style.display = 'none';
         if (yieldLayer) { map.removeLayer(yieldLayer); yieldLayer = null; }
         yieldForecastById = {};
+        countryForecast = null;
         yieldModelMeta = null;
       }
     });
@@ -1615,6 +1636,19 @@
     var _yieldYearSel = document.getElementById('agro-yield-year');
     if (_yieldCropSel) _yieldCropSel.addEventListener('change', _yieldReload);
     if (_yieldYearSel) _yieldYearSel.addEventListener('change', _yieldReload);
+
+    // По другим странам эталон — FAOSTAT: только «зерновые (всего)» и «пшеница».
+    if (COUNTRY !== 'RU' && _yieldCropSel) {
+      _yieldCropSel.innerHTML =
+        '<option value="grains_total">Зерновые (всего)</option>'
+        + '<option value="wheat">Пшеница</option>';
+    }
+    var _yieldNote = document.getElementById('agro-yield-footnote');
+    if (COUNTRY !== 'RU' && _yieldNote) {
+      _yieldNote.textContent = 'Факт — FAOSTAT. Прогноз — тренд урожайности страны '
+        + 'с поправкой по погоде (ERA5-Land), если на прошлых годах она точнее '
+        + 'тренда. Данных по субъектам этой страны нет — единый прогноз.';
+    }
 
     /* ── Checkbox: Границы угодий (MVT) ────────── */
     var cropColors = {
