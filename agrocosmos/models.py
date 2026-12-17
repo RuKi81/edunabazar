@@ -1034,6 +1034,7 @@ class CropYieldStat(models.Model):
         MANUAL = 'manual', 'Ручная загрузка'
         PARTNER = 'partner', 'Партнёр (агрохолдинг/страховщик)'
         FAOSTAT = 'faostat', 'FAOSTAT'
+        NATIONAL_STAT = 'national_stat', 'Нацстатистика другой страны'
 
     country = models.CharField(
         max_length=2, choices=COUNTRY_CHOICES, null=True, blank=True,
