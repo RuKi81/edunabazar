@@ -84,6 +84,11 @@ class Command(BaseCommand):
         )
 
         parser.add_argument(
+            '--in-season', action='store_true',
+            help='Только страны, у которых сейчас сезон прогноза: три месяца до '
+                 'уборочного и начало уборочного (с --country-level; для расписания)',
+        )
+        parser.add_argument(
             '--country', type=str.upper, choices=[c.code for c in COUNTRIES],
             default=None, help='Страна, по субъектам которой считать прогноз (по умолчанию RU)',
         )
@@ -91,8 +96,9 @@ class Command(BaseCommand):
     def handle(self, *args, **opts):
         if opts['country_level'] and opts['country'] is not None:
             raise CommandError('--country — для прогноза по субъектам; используйте --countries')
-        if not opts['country_level'] and opts['countries']:
-            raise CommandError('--countries требует --country-level; для субъектов используйте --country')
+        if not opts['country_level'] and (opts['countries'] or opts['in_season']):
+            raise CommandError(
+                '--countries и --in-season требуют --country-level; для субъектов используйте --country')
         if opts['country_level']:
             self._handle_country(opts)
             return
@@ -239,16 +245,24 @@ class Command(BaseCommand):
     # ── Страновой уровень ────────────────────────────────────────────
     def _handle_country(self, opts) -> None:
         """Прогноз на уровне стран: pooled-модель + правило навыка."""
-        from agrocosmos.services.yield_country import forecast_country
+        from agrocosmos.services.yield_country import (
+            countries_in_season, forecast_country,
+        )
         forecast_date = opts['date'] or _dt.date.today()
         year = opts['year'] or forecast_date.year
+        only = None
+        if opts['in_season']:
+            only = countries_in_season(forecast_date, opts['countries'])
+            if not only:
+                self.stdout.write(f'На {forecast_date} нет стран в сезоне прогноза — расчёт не нужен.')
+                return
         for crop in opts['crop']:
             self.stdout.write(self.style.MIGRATE_HEADING(
                 f'═══ Прогноз урожайности по странам: {crop}, '
                 f'{year} год, на {forecast_date} ═══'
             ))
             result = forecast_country(
-                crop, year, forecast_date, countries=opts['countries'],
+                crop, year, forecast_date, countries=opts['countries'], only=only,
             )
             if result is None:
                 self.stdout.write(self.style.ERROR(

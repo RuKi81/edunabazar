@@ -117,10 +117,19 @@ class CountryForecastTests(TestCase):
         cls.facts_past = {cc: {y: v for y, v in hist.items() if y < YEAR}
                          for cc, hist in cls.facts.items()}
 
-    def _forecast(self, forecast_date=date(YEAR, 9, 15)):
+    def _forecast(self, forecast_date=date(YEAR, 9, 15), **options):
         p_facts, p_bounds, p_weather = _loaders(self.facts_past, self.weather)
         with p_facts, p_bounds, p_weather:
-            return forecast_country('grains_total', YEAR, forecast_date)
+            return forecast_country('grains_total', YEAR, forecast_date, **options)
+
+    def test_only_limits_forecasts_but_not_training(self):
+        full = {f['country']: f for f in self._forecast()['forecasts']}
+        limited = self._forecast(only=['KZ'])
+        self.assertEqual([f['country'] for f in limited['forecasts']], ['KZ'])
+        kz = limited['forecasts'][0]
+        self.assertEqual(kz['forecast'], full['KZ']['forecast'])
+        self.assertEqual(kz['skill_pct'], full['KZ']['skill_pct'])
+        self.assertIsNone(self._forecast(only=[]))
 
     def test_forecast_applies_model_only_where_skillful(self):
         result = self._forecast()
@@ -256,3 +265,41 @@ class CountryForecastApiTests(TestCase):
         self.assertTrue(all(
             fc['country'] is None for fc in data['forecasts']
         ))
+
+
+class SeasonScheduleTests(TestCase):
+    """Расписание странового прогноза: только страны в сезоне."""
+
+    def test_countries_in_season(self):
+        from datetime import date
+        from agrocosmos.services.yield_country import countries_in_season
+        self.assertEqual(countries_in_season(date(2027, 1, 4)), ['EG'])
+        self.assertEqual(countries_in_season(date(2027, 4, 14)), ['TR', 'IR', 'EG'])
+        self.assertEqual(countries_in_season(date(2027, 4, 15)), ['TR', 'IR'])
+        self.assertEqual(countries_in_season(date(2027, 6, 7)), ['RU', 'KZ', 'BY', 'TR', 'IR'])
+        self.assertEqual(countries_in_season(date(2027, 9, 14)), ['KZ'])
+        self.assertEqual(countries_in_season(date(2027, 9, 15)), [])
+        self.assertEqual(countries_in_season(date(2027, 12, 20)), [])
+        self.assertEqual(countries_in_season(date(2027, 6, 7), ['KZ', 'EG']), ['KZ'])
+
+    def test_command_skips_run_out_of_season(self):
+        out = io.StringIO()
+        call_command('forecast_yield', '--country-level', '--in-season',
+                     '--date', '2027-11-01', stdout=out)
+        self.assertIn('нет стран в сезоне', out.getvalue())
+        self.assertFalse(YieldForecast.objects.exists())
+
+    def test_command_passes_only_countries_in_season(self):
+        from unittest.mock import patch
+        with patch('agrocosmos.services.yield_country.forecast_country',
+                   return_value=None) as forecast:
+            call_command('forecast_yield', '--country-level', '--in-season',
+                         '--crop', 'wheat', '--date', '2027-02-01', stdout=io.StringIO())
+        # Модель учится на всех странах, прогноз — только странам в сезоне.
+        self.assertEqual(forecast.call_args.kwargs['only'], ['EG'])
+        self.assertIsNone(forecast.call_args.kwargs['countries'])
+
+    def test_in_season_needs_country_level(self):
+        from django.core.management.base import CommandError
+        with self.assertRaises(CommandError):
+            call_command('forecast_yield', '--in-season', stdout=io.StringIO())

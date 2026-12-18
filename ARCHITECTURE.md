@@ -771,6 +771,9 @@ Scope по умолчанию ограничен районами, на кото
 | `07:00 / 04:00` | `fetch_news --count 3` | RSS → GigaChat рерайт в `News` |
 | `07:30 / 04:30` | `fetch_weather` | Догрузка суточной погоды ERA5-Land в `RegionWeatherDaily` |
 | `пн 08:30 / 05:30, июнь–октябрь` | `forecast_yield` | Прогноз урожайности субъектов на дату (тренд, погода, NDVI) в `YieldForecast` |
+| `пн 08:45 / 05:45, июнь–октябрь` | `forecast_yield --country KZ --crop grains_total` | Прогноз урожайности по областям Казахстана |
+| `пн 08:50 / 05:50, январь–сентябрь` | `forecast_yield --country-level --in-season` | Страновой прогноз — только страны в сезоне (три месяца до уборочного и его начало) |
+| `5-е число, 06:00 / 03:00` | `import_kazakhstan_yield` | Обновление рядов урожайности по областям Казахстана (stat.gov.kz) |
 | `09:00 / 06:00` | `check_monitoring` | Запуск MODIS-пайплайнов по `MonitoringTask` |
 | `10:00 / 07:00` | `check_raster_monitoring` | S2 + L8 оперативный NDVI |
 | `11:00 / 08:00` | `detect_district_ndvi_alerts` | District-level MODIS-алерты по подписанным районам, email подписчикам |

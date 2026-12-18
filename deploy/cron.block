@@ -9,6 +9,12 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 30 4 * * * cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py fetch_weather >> /var/log/fetch_weather.log 2>&1
 # Weekly yield forecast, Mondays June-October at 08:30 Moscow (05:30 UTC), after the weather top-up: trend + weather, + NDVI from August; the season total is saved once in October
 30 5 * 6-10 1 cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py forecast_yield >> /var/log/forecast_yield.log 2>&1
+# Weekly yield forecast for regions of Kazakhstan, Mondays June-October at 08:45 Moscow (05:45 UTC): trend + weather where the model beats the region trend; the season total is saved once in October
+45 5 * 6-10 1 cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py forecast_yield --country KZ --crop grains_total >> /var/log/forecast_yield.log 2>&1
+# Weekly country-level yield forecast, Mondays January-September at 08:50 Moscow (05:50 UTC): only countries in season (three months before the harvest month and its first two weeks: EG Jan-Apr, IR Mar-Jun, TR Apr-Jul, BY/RU May-Aug, KZ Jun-Sep)
+50 5 * 1-9 1 cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py forecast_yield --country-level --in-season --crop grains_total wheat >> /var/log/forecast_yield.log 2>&1
+# Monthly refresh of Kazakhstan regional yield statistics (stat.gov.kz) on the 5th at 06:00 Moscow (03:00 UTC)
+0 3 5 * * cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py import_kazakhstan_yield >> /var/log/import_yield_stats.log 2>&1
 # Daily MODIS monitoring check at 09:00 Moscow (06:00 UTC)
 0 6 * * * cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py check_monitoring >> /var/log/check_monitoring.log 2>&1
 # Daily S2+L8 monitoring check at 10:00 Moscow (07:00 UTC)

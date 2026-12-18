@@ -63,6 +63,13 @@ SEASON_WINDOWS = (
 # Даты «боевого» прогноза — за столько месяцев до уборочного месяца.
 DEFAULT_MONTHS_BEFORE = (3, 2, 1, 0)
 
+# Сезон прогноза страны: с первого дня третьего месяца до уборочного по
+# этот день уборочного месяца. Признаки кончаются месяцем перед уборочным,
+# а ERA5-Land отстаёт примерно на неделю — к этому дню итог уже посчитан,
+# дальше прогноз не меняется.
+SEASON_LEAD_MONTHS = 3
+SEASON_LAST_DAY = 14
+
 # Проверочные годы метрик — только современные (1980-е нужны для обучения,
 # а оценивать боевой прогноз правильнее на недавних годах).
 EVAL_FROM_YEAR = 2005
@@ -281,6 +288,18 @@ def run_country_backtest(
 MIN_CI_RESIDUALS = 10
 
 
+def countries_in_season(forecast_date: date, countries=None) -> list[str]:
+    """Страны, у которых на ``forecast_date`` идёт сезон прогноза урожая
+    этого календарного года (для еженедельного расчёта по расписанию)."""
+    year = forecast_date.year
+    return [
+        cc for cc in (countries or MONITORED_COUNTRIES)
+        if cc in HARVEST_MONTH
+        and month_window(year, HARVEST_MONTH[cc], -SEASON_LEAD_MONTHS) <= forecast_date
+        <= date(year, HARVEST_MONTH[cc], SEASON_LAST_DAY)
+    ]
+
+
 def _country_targets(facts, weather, year, horizon) -> list[dict]:
     """Строки прогноза на ``year`` по странам: тренд и признаки на горизонт."""
     targets = []
@@ -320,13 +339,15 @@ def _country_skills(X, y, years, groups, loyo):
 
 
 def forecast_country(
-    crop: str, year: int, forecast_date: date, countries=None,
+    crop: str, year: int, forecast_date: date, countries=None, only=None,
 ) -> Optional[dict]:
     """Прогноз урожая ``year`` по странам на ``forecast_date``.
 
     Общая (pooled) модель на всех странах с фактом; поправка к тренду
     применяется только в странах, где её исторический навык ≥ MIN_SKILL_PCT,
     остальные получают чистый тренд. ``None``, если данных недостаточно.
+    ``countries`` ограничивает и обучение, и прогноз; ``only`` — только
+    страны, которым прогноз нужен (модель учится на всех).
     """
     facts = load_country_facts(crop, countries)
     countries = [
@@ -350,7 +371,10 @@ def forecast_country(
     rows = build_rows(
         facts, weather, horizon=horizon, first_year=1981, last_year=year - 1,
     )
-    targets = _country_targets(facts, weather, year, horizon)
+    targets = [
+        t for t in _country_targets(facts, weather, year, horizon)
+        if only is None or t['country'] in only
+    ]
     if not rows or not targets:
         return None
 
