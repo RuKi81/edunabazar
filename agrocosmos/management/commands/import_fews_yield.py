@@ -18,14 +18,22 @@
 (``wheat_rainfed``): на орошении урожай от погоды почти не зависит, и
 в общей урожайности погодный сигнал размыт.
 
+С боевого сервера хранилище не отвечает (запрос зависает), поэтому в
+репозитории лежит снимок выгрузки ``agrocosmos/fixtures/fews/<страна>.csv.gz``
+— только строки пшеницы уровня субъекта. Обновление снимка: выгрузить CSV
+там, где API доступен (``--save-snapshot``), и закоммитить.
+
 Использование:
-    python manage.py import_fews_yield --dry-run
-    python manage.py import_fews_yield --country TR
+    python manage.py import_fews_yield --snapshot --dry-run
+    python manage.py import_fews_yield --snapshot
+    python manage.py import_fews_yield --country TR            # прямо из API
+    python manage.py import_fews_yield --save-snapshot         # обновить снимок
     python manage.py import_fews_yield --country IR --file fews_IR.csv
 """
 from __future__ import annotations
 
 import csv
+import gzip
 import io
 from collections import defaultdict
 from dataclasses import dataclass
@@ -38,6 +46,7 @@ from django.db import transaction
 from agrocosmos.models import CropYieldStat, Region, YieldCrop
 
 API_URL = 'https://fdw.fews.net/api/cropproductionindicatorvalue/'
+SNAPSHOT_DIR = Path(__file__).resolve().parents[2] / 'fixtures' / 'fews'
 FIELDS = (
     'admin_1,admin_2,period_date,indicator,value,unit,product,'
     'crop_production_system,status'
@@ -234,6 +243,46 @@ def read_rows(text: str) -> list[dict]:
     return list(csv.DictReader(io.StringIO(text)))
 
 
+def read_file(path: Path) -> list[dict]:
+    """Строки из CSV выгрузки или её снимка (``.gz``)."""
+    raw = path.read_bytes()
+    if path.suffix == '.gz':
+        raw = gzip.decompress(raw)
+    return read_rows(raw.decode('utf-8-sig'))
+
+
+def snapshot_path(country: str) -> Path:
+    return SNAPSHOT_DIR / f'{country}.csv.gz'
+
+
+def write_snapshot(country: str, rows: list[dict]) -> int:
+    """Снимок выгрузки: только годные строки пшеницы уровня субъекта.
+
+    Строки отсортированы, время в заголовке gzip обнулено — повторная
+    выгрузка тех же данных даёт тот же файл.
+    """
+    names = FIELDS.split(',')
+    keep = sorted(
+        (
+            {**row, 'value': repr(round(float(row['value']), 6))}
+            for row in rows
+            if row.get('product') in WHEAT_PRODUCTS and not row.get('admin_2')
+            and (row.get('status') or 'Collected') == 'Collected'
+            and _number(row.get('value')) is not None
+        ),
+        key=lambda row: [row[name] for name in names],
+    )
+    text = io.StringIO()
+    writer = csv.DictWriter(text, names, extrasaction='ignore', lineterminator='\n')
+    writer.writeheader()
+    writer.writerows(keep)
+    SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    with open(snapshot_path(country), 'wb') as out:
+        with gzip.GzipFile(fileobj=out, mode='wb', mtime=0, filename='') as packed:
+            packed.write(text.getvalue().encode('utf-8'))
+    return len(keep)
+
+
 class Command(BaseCommand):
     help = 'Импорт урожайности пшеницы по субъектам Турции, Ирана и Египта (FEWS NET)'
 
@@ -246,21 +295,38 @@ class Command(BaseCommand):
             '--file', type=Path, default=None,
             help='CSV выгрузки вместо запроса к API (только с одной страной)',
         )
+        parser.add_argument(
+            '--snapshot', action='store_true',
+            help='Читать снимок выгрузки из репозитория, а не API '
+                 '(с боевого сервера API не отвечает)',
+        )
+        parser.add_argument(
+            '--save-snapshot', action='store_true',
+            help='Выгрузить из API и обновить снимок в репозитории; в БД не пишет',
+        )
         parser.add_argument('--dry-run', action='store_true', help='Без записи в БД')
 
     def handle(self, *args, **opts):
         if opts['file'] and len(opts['country']) != 1:
             raise CommandError('--file задаётся вместе с одной страной: --country TR')
+        if sum(bool(opts[name]) for name in ('file', 'snapshot', 'save_snapshot')) > 1:
+            raise CommandError('--file, --snapshot и --save-snapshot вместе не задаются')
         self.stdout.write(self.style.MIGRATE_HEADING(
             '═══ Импорт урожайности пшеницы по субъектам (FEWS NET) ═══'))
         for country in opts['country']:
             try:
-                rows = (
-                    read_rows(opts['file'].read_text(encoding='utf-8-sig'))
-                    if opts['file'] else fetch_rows(country)
-                )
+                if opts['file'] or opts['snapshot']:
+                    rows = read_file(opts['file'] or snapshot_path(country))
+                else:
+                    rows = fetch_rows(country)
             except (OSError, requests.RequestException) as exc:
-                self.stderr.write(f'  {country}: выгрузка не получена — {exc}')
+                self.stderr.write(
+                    f'  {country}: выгрузка не получена — {exc}\n'
+                    f'    снимок из репозитория: --snapshot')
+                continue
+            if opts['save_snapshot']:
+                kept = write_snapshot(country, rows)
+                self.stdout.write(f'  {country}: в снимок записано строк — {kept}')
                 continue
             self._import_country(country, rows, dry_run=opts['dry_run'])
 

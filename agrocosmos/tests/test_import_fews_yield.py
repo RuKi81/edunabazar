@@ -15,7 +15,7 @@ from django.core.management.base import CommandError
 from django.test import SimpleTestCase, TestCase
 
 from agrocosmos.management.commands.import_fews_yield import (
-    REGION_CODES, build_series, read_rows,
+    REGION_CODES, build_series, read_file, read_rows, snapshot_path,
 )
 from agrocosmos.models import CropYieldStat, Region, YieldCrop
 
@@ -117,6 +117,44 @@ class BuildSeriesTests(SimpleTestCase):
         self.assertIn((YieldCrop.WHEAT, 'Konya', 2020), build_series(rows))
 
 
+class SnapshotTests(SimpleTestCase):
+    """Снимок выгрузки в репозитории — то, что импортируется на сервере."""
+
+    def _series(self, country, crop=YieldCrop.WHEAT):
+        series = build_series(read_file(snapshot_path(country)))
+        codes = REGION_CODES[country]
+        return {key: obs for key, obs in series.items()
+                if key[0] == crop and key[1] in codes}
+
+    def test_coverage(self):
+        expected = {'TR': (80, 1992, 2024), 'IR': (31, 1997, 2024), 'EG': (26, 2004, 2024)}
+        for country, (n_regions, first, last) in expected.items():
+            series = self._series(country)
+            years = [year for _, _, year in series]
+            regions = {REGION_CODES[country][admin] for _, admin, _ in series}
+            self.assertEqual((len(regions), min(years), max(years)), (n_regions, first, last), country)
+            self.assertTrue(all(0 < obs.yield_t_per_ha <= 8.0 for obs in series.values()), country)
+        self.assertEqual(len(self._series('TR')), 2517)
+        self.assertEqual(len(self._series('IR', YieldCrop.WHEAT_RAINFED)), 562)
+
+    def test_known_official_values(self):
+        # Минсельхоз Ирана, 1400–1401: Восточный Азербайджан, богара 887 кг/га.
+        rainfed = self._series('IR', YieldCrop.WHEAT_RAINFED)
+        self.assertAlmostEqual(
+            rainfed[(YieldCrop.WHEAT_RAINFED, 'East Azerbaijan', 2022)].yield_t_per_ha, 0.887, places=3)
+        # CAPMAS, 2015/16: Шаркия, сбор пшеницы 1 173 942 т.
+        sharkia = self._series('EG')[(YieldCrop.WHEAT, 'Sharkeyia', 2016)]
+        self.assertAlmostEqual(sharkia.gross_t, 1173942, delta=1)
+
+    def test_snapshot_is_rewritten_identically(self):
+        from agrocosmos.management.commands import import_fews_yield as module
+        rows = read_file(snapshot_path('EG'))
+        with TemporaryDirectory() as folder, patch.object(module, 'SNAPSHOT_DIR', Path(folder)):
+            self.assertEqual(module.write_snapshot('EG', rows), len(rows))
+            self.assertEqual(
+                (Path(folder) / 'EG.csv.gz').read_bytes(), snapshot_path('EG').read_bytes())
+
+
 class RegionCodesTests(SimpleTestCase):
 
     def test_every_country_has_all_its_regions(self):
@@ -187,3 +225,20 @@ class ImportCommandTests(TestCase):
             self.assertEqual(CropYieldStat.objects.count(), 1)
             with self.assertRaises(CommandError):
                 call_command('import_fews_yield', '--file', str(path), stdout=io.StringIO())
+
+    def test_snapshot_import(self):
+        out = io.StringIO()
+        call_command('import_fews_yield', '--snapshot', '--country', 'TR', 'IR', stdout=out)
+        text = out.getvalue()
+        self.assertIn('TR, wheat: 32 наблюдений, субъектов 1 из 1, годы 1992–2024', text)
+        self.assertIn('IR, wheat_rainfed:', text)
+        self.assertEqual(CropYieldStat.objects.filter(region=self.konya).count(), 32)
+
+    def test_unreachable_api_points_to_snapshot(self):
+        import requests
+        out = io.StringIO()
+        with patch('agrocosmos.management.commands.import_fews_yield.fetch_rows',
+                   side_effect=requests.ConnectTimeout('timed out')):
+            call_command('import_fews_yield', '--country', 'TR', stdout=out, stderr=out)
+        self.assertIn('--snapshot', out.getvalue())
+        self.assertFalse(CropYieldStat.objects.exists())
