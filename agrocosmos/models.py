@@ -1010,6 +1010,7 @@ class YieldCrop(models.TextChoices):
     WHEAT = 'wheat', 'Пшеница (все)'
     WHEAT_WINTER = 'wheat_winter', 'Пшеница озимая'
     WHEAT_SPRING = 'wheat_spring', 'Пшеница яровая'
+    WHEAT_RAINFED = 'wheat_rainfed', 'Пшеница богарная'
     BARLEY = 'barley', 'Ячмень'
     CORN_GRAIN = 'corn_grain', 'Кукуруза на зерно'
     SUNFLOWER = 'sunflower', 'Подсолнечник'
@@ -1035,6 +1036,7 @@ class CropYieldStat(models.Model):
         PARTNER = 'partner', 'Партнёр (агрохолдинг/страховщик)'
         FAOSTAT = 'faostat', 'FAOSTAT'
         NATIONAL_STAT = 'national_stat', 'Нацстатистика другой страны'
+        FEWS_NET = 'fews_net', 'FEWS NET (официальная статистика стран)'
 
     country = models.CharField(
         max_length=2, choices=COUNTRY_CHOICES, null=True, blank=True,
