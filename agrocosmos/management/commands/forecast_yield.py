@@ -126,7 +126,7 @@ class Command(BaseCommand):
 
     def _print_run(self, run) -> None:
         if run.cutoff is None:
-            basis = 'до 1 июня — только тренд'
+            basis = 'сезон ещё не начался — только тренд'
         elif run.cutoff == SEASON_END:
             basis = 'итог сезона'
         else:

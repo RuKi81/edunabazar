@@ -42,7 +42,8 @@ from agrocosmos.services.yield_features import (
     load_ndvi_series,
 )
 from agrocosmos.services.yield_weather import (
-    compute_weather_features, load_weather, weather_horizon,
+    RegionalSeason, compute_weather_features, load_weather, regional_season,
+    weather_horizon,
 )
 
 MODEL_FROM = (6, 1)
@@ -90,11 +91,19 @@ class ForecastRun:
     region_skills: dict = field(default_factory=dict)
 
 
-def forecast_cutoff(year: int, forecast_date: _dt.date) -> Optional[str]:
-    """На какую дату сезона ``year`` считать признаки."""
-    if forecast_date >= _dt.date(year, *SEASON_END_FROM):
+def forecast_cutoff(
+    year: int, forecast_date: _dt.date, season: Optional[RegionalSeason] = None,
+) -> Optional[str]:
+    """На какую дату сезона ``year`` считать признаки.
+
+    ``season`` — сезон страны с нероссийским календарём: прогноз с
+    поправкой начинается за три месяца до уборочного, итог — в его середине.
+    """
+    season_end = season.season_end_from(year) if season else _dt.date(year, *SEASON_END_FROM)
+    model_from = season.model_from(year) if season else _dt.date(year, *MODEL_FROM)
+    if forecast_date >= season_end:
         return SEASON_END
-    if forecast_date < _dt.date(year, *MODEL_FROM):
+    if forecast_date < model_from:
         return None
     return forecast_date.strftime('%m-%d')
 
@@ -153,13 +162,14 @@ def _samples(facts, year: int, trend_window: int) -> tuple[list, list]:
     return history, targets
 
 
-def _features(rows, cutoff, with_ndvi: bool, series, weather) -> tuple[list, list]:
+def _features(rows, cutoff, with_ndvi: bool, series, weather, season=None) -> tuple[list, list]:
     """Погодные признаки и признаки NDVI по выборкам на дату ``cutoff``."""
     none = [None] * len(rows)
     if cutoff is None:
         return none, none
+    compute = season.features if season else compute_weather_features
     weather_features = [
-        compute_weather_features(weather[r], y, weather_horizon(y, cutoff_doy(y, cutoff)))
+        compute(weather[r], y, weather_horizon(y, cutoff_doy(y, cutoff)))
         if r in weather else None
         for r, y, _, _ in rows
     ]
@@ -351,6 +361,7 @@ def build_forecast(
     facts: dict[int, dict[int, float]], series: dict, weather: dict,
     year: int, forecast_date: _dt.date, trend_window: int = TREND_WINDOW,
     use_ndvi: bool = True, gate_by_region: bool = False,
+    season: Optional[RegionalSeason] = None,
 ) -> ForecastRun:
     """Прогноз урожая ``year`` по данным, доступным на ``forecast_date``.
 
@@ -358,7 +369,7 @@ def build_forecast(
     ``gate_by_region`` — применять поправку модели только к субъектам, на
     истории которых она точнее тренда (остальным — тренд субъекта).
     """
-    cutoff = forecast_cutoff(year, forecast_date)
+    cutoff = forecast_cutoff(year, forecast_date, season)
     history, targets = _samples(facts, year, trend_window)
     rows = history + targets
     regions, years, actual, trend = (
@@ -369,7 +380,8 @@ def build_forecast(
 
     with_ndvi = use_ndvi and (
         cutoff == SEASON_END or forecast_date >= _dt.date(year, *NDVI_FROM))
-    weather_features, ndvi_features = _features(rows, cutoff, with_ndvi, series, weather)
+    weather_features, ndvi_features = _features(
+        rows, cutoff, with_ndvi, series, weather, season)
     weather_matrix, ndvi_matrix = _matrix(weather_features), _matrix(ndvi_features)
 
     candidates = _evaluate_candidates(
@@ -431,6 +443,7 @@ def run_forecast(
     run = build_forecast(
         facts, series, weather, year, forecast_date,
         use_ndvi=not foreign, gate_by_region=foreign,
+        season=regional_season(country),
     )
     run.country = country
     return run

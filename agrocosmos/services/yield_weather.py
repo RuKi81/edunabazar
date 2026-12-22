@@ -86,6 +86,72 @@ class RegionWeather:
         return None if np.isnan(part).any() else part
 
 
+def _month_start(year: int, month: int, offset: int) -> date:
+    """Первые сутки месяца, сдвинутого на ``offset`` месяцев от (year, month)."""
+    shift, index = divmod(month - 1 + offset, 12)
+    return date(year + shift, index + 1, 1)
+
+
+# Окна признаков в месяцах от уборочного: (признак, поле, первый месяц,
+# последний месяц, свёртка); −1 — месяц перед уборочным.
+SEASON_WINDOWS = (
+    ('s_soil_mid', ROOT_ZONE, -5, -3, np.mean),    # влага в середине сезона
+    ('s_soil_late', ROOT_ZONE, -2, -1, np.mean),   # влага в налив
+)
+# За сколько месяцев до уборочного начинается прогноз с поправкой модели.
+SEASON_LEAD_MONTHS = 3
+# С этого дня уборочного месяца считается итог сезона: признаки кончаются
+# предыдущим месяцем, а ERA5-Land отстаёт примерно на неделю.
+SEASON_TOTAL_DAY = 15
+
+
+@dataclass(frozen=True)
+class RegionalSeason:
+    """Сезон субъектов страны, где календарь не российский.
+
+    Окна ``WINDOWS`` привязаны к датам (весна — апрель и май, уборка в
+    августе). Где пшеницу убирают в апреле–июле, признаки и даты прогноза
+    отсчитываются от уборочного месяца страны. Набор признаков подобран
+    на турецких провинциях: влажность корнеобитаемого слоя в середине
+    сезона и в налив; осадки и температура точности не прибавили.
+    """
+    harvest_month: int
+
+    def features(self, weather: RegionWeather, year: int, horizon: date) -> Optional[dict]:
+        """Признаки урожая ``year`` по данным до ``horizon`` включительно."""
+        features: dict[str, float] = {}
+        for name, field, first_month, last_month, reduce in SEASON_WINDOWS:
+            first = _month_start(year, self.harvest_month, first_month)
+            last = min(
+                _month_start(year, self.harvest_month, last_month + 1) - timedelta(days=1),
+                horizon,
+            )
+            if (last - first).days + 1 < MIN_WINDOW_DAYS:
+                continue    # окно ещё не началось или только началось
+            part = weather.window(field, first, last)
+            if part is None:
+                return None
+            features[name] = float(reduce(part))
+        return features or None
+
+    def model_from(self, year: int) -> date:
+        return _month_start(year, self.harvest_month, -SEASON_LEAD_MONTHS)
+
+    def season_end_from(self, year: int) -> date:
+        return date(year, self.harvest_month, SEASON_TOTAL_DAY)
+
+
+# Уборочные месяцы — как в страновом прогнозе (``yield_country.HARVEST_MONTH``).
+REGIONAL_SEASONS = {
+    'TR': RegionalSeason(7), 'IR': RegionalSeason(6), 'EG': RegionalSeason(4),
+}
+
+
+def regional_season(country: str) -> Optional[RegionalSeason]:
+    """Сезон субъектов страны; ``None`` — российский календарь."""
+    return REGIONAL_SEASONS.get(country)
+
+
 def load_weather(region_ids, date_from: date, date_to: date) -> dict[int, RegionWeather]:
     """Суточная погода субъектов за период: {region_id: RegionWeather}."""
     n_days = (date_to - date_from).days + 1

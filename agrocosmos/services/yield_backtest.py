@@ -42,7 +42,8 @@ from agrocosmos.services.yield_model import (
     MIN_BASELINE_YEARS, apply_scaler, fit_ridge, fit_scaler, predict_anomaly,
 )
 from agrocosmos.services.yield_weather import (
-    climate_zones, compute_weather_features, load_weather, weather_horizon,
+    climate_zones, compute_weather_features, load_weather, regional_season,
+    weather_horizon,
 )
 
 # Даты прогноза в формате «ММ-ДД».
@@ -327,13 +328,17 @@ def _ndvi_features(extract, cutoff, samples, series) -> list:
     return out
 
 
-def _weather_features(cutoff, samples, weather) -> list:
-    """Погодные признаки по выборкам; ``None``, где погоды нет."""
+def _weather_features(cutoff, samples, weather, compute=compute_weather_features) -> list:
+    """Погодные признаки по выборкам; ``None``, где погоды нет.
+
+    ``compute(погода, год, горизонт)`` — календарные окна или окна от
+    уборочного месяца страны (``RegionalSeason.features``).
+    """
     out = []
     for region_id, year, _, _ in samples:
         region = weather.get(region_id)
         horizon = weather_horizon(year, cutoff_doy(year, cutoff))
-        out.append(compute_weather_features(region, year, horizon) if region else None)
+        out.append(compute(region, year, horizon) if region else None)
     return out
 
 
@@ -488,11 +493,16 @@ def _evaluate_variant(variant, samples, in_pairs, ndvi, weather, scheme, alpha, 
     return out
 
 
-def _backtest_cutoff(cutoff, samples, in_pairs, series, weather, scheme, alpha, variants) -> dict:
+def _backtest_cutoff(
+    cutoff, samples, in_pairs, series, weather, scheme, alpha, variants,
+    compute=compute_weather_features,
+) -> dict:
     no_features = [None] * len(samples)
     zones = climate_zones(weather) if weather else {}
     ndvi_features: dict[Callable, list] = {}
-    weather_features = _weather_features(cutoff, samples, weather) if weather else no_features
+    weather_features = (
+        _weather_features(cutoff, samples, weather, compute) if weather else no_features
+    )
     results = []
     for variant in variants:
         ndvi = no_features
@@ -517,6 +527,7 @@ def backtest(
     alpha: Optional[float] = None,
     include_season_end: bool = True,
     variants: Iterable[Variant] = VARIANTS,
+    weather_features: Callable = compute_weather_features,
 ) -> dict:
     """Бэктест на готовых данных.
 
@@ -553,7 +564,10 @@ def backtest(
         'trend_window': trend_window,
         'trend_all': trend_all,
         'cutoffs': [
-            _backtest_cutoff(cutoff, samples, in_pairs, series, weather or {}, scheme, alpha, variants)
+            _backtest_cutoff(
+                cutoff, samples, in_pairs, series, weather or {}, scheme, alpha, variants,
+                weather_features,
+            )
             for cutoff in labels
         ],
     }
@@ -602,6 +616,9 @@ def run_backtest(
         first=Min('day'), last=Max('day'),
     )
 
+    season = regional_season(country)
+    if season:
+        options.setdefault('weather_features', season.features)
     result = backtest(facts, series, weather, **options)
     result.update(
         crop=crop,

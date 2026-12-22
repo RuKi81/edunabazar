@@ -462,3 +462,80 @@ class RegionLimitsTests(SimpleTestCase):
         others = [(a.forecast, b.forecast) for a, b in zip(free.forecasts, limited.forecasts)
                   if a.region_id != 3]
         self.assertTrue(all(abs(a - b) < 1e-9 for a, b in others))
+
+
+class RegionalSeasonTests(SimpleTestCase):
+    """Признаки и даты прогноза от уборочного месяца страны (TR, IR, EG)."""
+
+    def test_seasons_follow_country_harvest_months(self):
+        from agrocosmos.services.yield_country import HARVEST_MONTH
+        from agrocosmos.services.yield_weather import REGIONAL_SEASONS, regional_season
+        for country, season in REGIONAL_SEASONS.items():
+            self.assertEqual(season.harvest_month, HARVEST_MONTH[country], country)
+        self.assertIsNone(regional_season('RU'))
+        self.assertIsNone(regional_season('KZ'))
+
+    def test_dates(self):
+        from agrocosmos.services.yield_weather import RegionalSeason
+        turkey, egypt = RegionalSeason(7), RegionalSeason(4)
+        self.assertEqual(turkey.model_from(2027), date(2027, 4, 1))
+        self.assertEqual(turkey.season_end_from(2027), date(2027, 7, 15))
+        self.assertEqual(egypt.model_from(2027), date(2027, 1, 1))
+        self.assertIsNone(forecast_cutoff(2027, date(2027, 3, 31), turkey))
+        self.assertEqual(forecast_cutoff(2027, date(2027, 4, 1), turkey), '04-01')
+        self.assertEqual(forecast_cutoff(2027, date(2027, 7, 14), turkey), '07-14')
+        self.assertEqual(forecast_cutoff(2027, date(2027, 7, 15), turkey), SEASON_END)
+        # Тот же день по российскому календарю — ещё середина сезона.
+        self.assertEqual(forecast_cutoff(2027, date(2027, 7, 15)), '07-15')
+
+    def test_features_use_windows_before_harvest_month(self):
+        from agrocosmos.services.yield_weather import ROOT_ZONE, RegionalSeason
+        weather = _flat_weather()
+        # Уборка в июле: середина сезона — февраль–апрель, налив — май–июнь.
+        _set(weather, ROOT_ZONE, date(YEAR, 2, 1), date(YEAR, 4, 30), 0.40)
+        _set(weather, ROOT_ZONE, date(YEAR, 5, 1), date(YEAR, 6, 30), 0.10)
+        season = RegionalSeason(7)
+        full = season.features(weather, YEAR, date(YEAR, 9, 30))
+        self.assertAlmostEqual(full['s_soil_mid'], 0.40)
+        self.assertAlmostEqual(full['s_soil_late'], 0.10)
+        # На 10 мая налив только начался: признака ещё нет, будущее не видно.
+        early = season.features(weather, YEAR, date(YEAR, 5, 10))
+        self.assertEqual(list(early), ['s_soil_mid'])
+        self.assertIsNone(season.features(weather, YEAR, date(YEAR, 1, 20)))
+
+    def test_forecast_and_backtest_use_season_features(self):
+        from agrocosmos.services.yield_backtest import backtest
+        from agrocosmos.services.yield_weather import ROOT_ZONE, RegionalSeason
+        rng = np.random.default_rng(7)
+        season = RegionalSeason(7)
+        facts, weather = {}, {}
+        for rid in range(1, 11):
+            weather[rid] = _flat_weather()
+            facts[rid] = {}
+            for year in range(2000, YEAR + 1):
+                wet = rng.uniform(-0.1, 0.1)
+                _set(weather[rid], ROOT_ZONE, date(year, 5, 1), date(year, 6, 30), 0.3 + wet)
+                facts[rid][year] = 2.0 + 0.03 * (year - 2000) + 8.0 * wet
+        truth = {rid: by_year.pop(YEAR) for rid, by_year in facts.items()}
+
+        # В апреле сезон идёт, но налива ещё не было — модели нечем отличиться.
+        april = build_forecast(facts, {}, weather, YEAR, date(YEAR, 4, 20),
+                               use_ndvi=False, gate_by_region=True, season=season)
+        self.assertEqual((april.cutoff, april.method), ('04-20', TREND))
+        july = build_forecast(facts, {}, weather, YEAR, date(YEAR, 7, 20),
+                              use_ndvi=False, gate_by_region=True, season=season)
+        self.assertEqual((july.cutoff, july.method), (SEASON_END, WEATHER))
+        self.assertEqual(july.feature_names, ['s_soil_mid', 's_soil_late'])
+        self.assertLess(
+            _rmse([f.forecast for f in july.forecasts], [truth[f.region_id] for f in july.forecasts]),
+            # Остаток — ошибка самого тренда, которую погода не исправляет.
+            0.7 * _rmse([f.trend for f in july.forecasts], [truth[f.region_id] for f in july.forecasts]),
+        )
+        # Без сезона страны тот же расчёт идёт по российским окнам.
+        calendar = build_forecast(facts, {}, weather, YEAR, date(YEAR, 7, 20), use_ndvi=False)
+        self.assertNotIn('s_soil_late', calendar.feature_names)
+
+        result = backtest(facts, {}, weather, cutoffs=['07-01'], weather_features=season.features)
+        variant = next(v for v in result['cutoffs'][0]['variants'] if v['name'] == 'weather')
+        self.assertEqual(variant['feature_names'], ['s_soil_mid', 's_soil_late'])
+        self.assertGreater(variant['skill_pct'], 30.0)
