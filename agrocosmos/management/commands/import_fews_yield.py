@@ -1,4 +1,4 @@
-"""Импорт урожайности пшеницы по субъектам Турции, Ирана и Египта.
+"""Импорт урожайности пшеницы по субъектам Турции, Ирана, Египта и Китая.
 
 Источник — хранилище данных FEWS NET (``fdw.fews.net``, открытый API):
 официальная статистика стран по субъектам с указанием исходного документа
@@ -11,7 +11,8 @@
 
 * Турция — мягкая и твёрдая пшеница отдельными продуктами;
 * Иран — богара и орошение отдельно;
-* Египет — старые и новые земли либо сразу «все земли».
+* Египет — старые и новые земли либо сразу «все земли»;
+* Китай — годовой итог и отдельно озимая и яровая пшеница (берётся итог).
 
 Урожайность субъекта — валовой сбор всех составляющих, делённый на их
 площадь (``wheat``). По Ирану дополнительно пишется богарная пшеница
@@ -49,7 +50,7 @@ API_URL = 'https://fdw.fews.net/api/cropproductionindicatorvalue/'
 SNAPSHOT_DIR = Path(__file__).resolve().parents[2] / 'fixtures' / 'fews'
 FIELDS = (
     'admin_1,admin_2,period_date,indicator,value,unit,product,'
-    'crop_production_system,status'
+    'crop_production_system,status,season_name'
 )
 
 # Продукты выгрузки, из которых складывается «пшеница (все)».
@@ -62,6 +63,9 @@ WHEAT_PRODUCTS = {
 }
 ALL_SYSTEMS = 'All (PS)'
 RAINFED = 'Rainfed (PS)'
+# Страны, где в выгрузке рядом с годовым итогом идут его части по сезонам
+# (озимая и яровая пшеница Китая): берутся только строки этого сезона.
+TOTAL_SEASON = {'CN': 'Annual'}
 
 # Урожайность пшеницы по субъекту вне этих пределов (т/га) — ошибка
 # исходной записи (единицы, опечатка), а не наблюдение.
@@ -116,12 +120,26 @@ REGION_CODES: dict[str, dict[str, str]] = {
         'Port Said': 'EG-PTS', 'Sohag': 'EG-SHG', 'Sharkeyia': 'EG-SHR',
         'North Sinai': 'EG-SIN', 'Suez': 'EG-SUZ', 'El Wadi el-Gedid': 'EG-WAD',
     },
+    'CN': {
+        'Anhui': 'CN-AH', 'Beijing': 'CN-BJ', 'Chongqing': 'CN-CQ',
+        'Fujian': 'CN-FJ', 'Gansu': 'CN-GS', 'Guangdong': 'CN-GD',
+        'Guangxi Zhuang': 'CN-GX', 'Guizhou': 'CN-GZ', 'Hainan': 'CN-HI',
+        'Hebei': 'CN-HE', 'Heilongjiang': 'CN-HL', 'Henan': 'CN-HA',
+        'Hubei': 'CN-HB', 'Hunan': 'CN-HN', 'Inner Mongolia': 'CN-NM',
+        'Jiangsu': 'CN-JS', 'Jiangxi': 'CN-JX', 'Jilin': 'CN-JL',
+        'Liaoning': 'CN-LN', 'Ningxia Hui': 'CN-NX', 'Qinghai': 'CN-QH',
+        'Shaanxi': 'CN-SN', 'Shandong': 'CN-SD', 'Shanghai': 'CN-SH',
+        'Shanxi': 'CN-SX', 'Sichuan': 'CN-SC', 'Tianjin': 'CN-TJ',
+        'Tibet Autonomous Region': 'CN-XZ', 'Xinjiang Uygur': 'CN-XJ',
+        'Yunnan': 'CN-YN', 'Zhejiang': 'CN-ZJ',
+    },
 }
 
 SOURCE_NOTES = {
     'TR': 'FEWS NET Data Warehouse: TÜİK, Bitkisel Üretim İstatistikleri',
     'IR': 'FEWS NET Data Warehouse: статистические ежегодники Минсельхоза Ирана',
     'EG': 'FEWS NET Data Warehouse: CAPMAS, Annual Bulletin of Crop Area and Plant Production',
+    'CN': 'FEWS NET Data Warehouse: статистические ежегодники провинций Китая',
 }
 
 
@@ -167,8 +185,11 @@ def _number(raw) -> float | None:
     return value if value == value else None
 
 
-def _components(rows) -> dict:
-    """{(субъект, год): {(продукт, система): _Component}} по строкам выгрузки."""
+def _components(rows, season: str | None = None) -> dict:
+    """{(субъект, год): {(продукт, система): _Component}} по строкам выгрузки.
+
+    ``season`` — брать только строки этого сезона (годовой итог).
+    """
     out: dict = defaultdict(lambda: defaultdict(_Component))
     for row in rows:
         field = _INDICATOR_FIELDS.get(row.get('indicator'))
@@ -178,6 +199,7 @@ def _components(rows) -> dict:
             or row.get('product') not in WHEAT_PRODUCTS
             or row.get('admin_2')                       # только уровень субъекта
             or (row.get('status') or 'Collected') != 'Collected'
+            or (season is not None and row.get('season_name') != season)
         ):
             continue
         year = int(str(row['period_date'])[:4])
@@ -205,14 +227,15 @@ def _combine(parts: list[_Component]) -> Observation | None:
     return Observation(value, area, gross)
 
 
-def build_series(rows) -> dict[tuple[str, str, int], Observation]:
+def build_series(rows, season: str | None = None) -> dict[tuple[str, str, int], Observation]:
     """{(культура, субъект в выгрузке, год): наблюдение} по строкам выгрузки.
 
     Если по продукту есть строка «все земли», частные системы (старые и
     новые земли, богара и орошение) для него не суммируются повторно.
+    ``season`` — сезон годового итога страны, см. ``TOTAL_SEASON``.
     """
     out = {}
-    for (admin, year), by_key in _components(rows).items():
+    for (admin, year), by_key in _components(rows, season).items():
         with_total = {product for product, system in by_key if system == ALL_SYSTEMS}
         parts = [
             part for (product, system), part in by_key.items()
@@ -264,7 +287,8 @@ def write_snapshot(country: str, rows: list[dict]) -> int:
     names = FIELDS.split(',')
     keep = sorted(
         (
-            {**row, 'value': repr(round(float(row['value']), 6))}
+            {name: row.get(name) or '' for name in names}
+            | {'value': repr(round(float(row['value']), 6))}
             for row in rows
             if row.get('product') in WHEAT_PRODUCTS and not row.get('admin_2')
             and (row.get('status') or 'Collected') == 'Collected'
@@ -284,7 +308,7 @@ def write_snapshot(country: str, rows: list[dict]) -> int:
 
 
 class Command(BaseCommand):
-    help = 'Импорт урожайности пшеницы по субъектам Турции, Ирана и Египта (FEWS NET)'
+    help = 'Импорт урожайности пшеницы по субъектам Турции, Ирана, Египта и Китая (FEWS NET)'
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -334,7 +358,8 @@ class Command(BaseCommand):
         regions = dict(Region.objects.filter(country=country).values_list('code', 'pk'))
         codes = REGION_CODES[country]
         records, skipped, no_region = [], set(), set()
-        for (crop, admin, year), obs in sorted(build_series(rows).items()):
+        series = build_series(rows, TOTAL_SEASON.get(country))
+        for (crop, admin, year), obs in sorted(series.items()):
             code = codes.get(admin)
             if code is None:
                 skipped.add(admin)

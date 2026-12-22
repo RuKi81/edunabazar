@@ -137,6 +137,19 @@ class SnapshotTests(SimpleTestCase):
         self.assertEqual(len(self._series('TR')), 2517)
         self.assertEqual(len(self._series('IR', YieldCrop.WHEAT_RAINFED)), 562)
 
+    def test_china_takes_annual_total_only(self):
+        # Рядом с годовым итогом в выгрузке идут озимая и яровая пшеница.
+        rows = read_file(snapshot_path('CN'))
+        self.assertGreater(len({row['season_name'] for row in rows}), 1)
+        series = build_series(rows, 'Annual')
+        henan = series[(YieldCrop.WHEAT, 'Henan', 2020)]
+        self.assertAlmostEqual(henan.yield_t_per_ha, 6.62, places=2)
+        self.assertAlmostEqual(henan.gross_t, 37531300, delta=1)
+        regions = {REGION_CODES['CN'][admin] for _, admin, _ in series}
+        years = [year for _, _, year in series]
+        self.assertEqual((len(regions), min(years)), (30, 1949))
+        self.assertGreaterEqual(max(years), 2022)
+
     def test_known_official_values(self):
         # Минсельхоз Ирана, 1400–1401: Восточный Азербайджан, богара 887 кг/га.
         rainfed = self._series('IR', YieldCrop.WHEAT_RAINFED)
@@ -159,7 +172,7 @@ class RegionCodesTests(SimpleTestCase):
 
     def test_every_country_has_all_its_regions(self):
         counts = {cc: len(set(codes.values())) for cc, codes in REGION_CODES.items()}
-        self.assertEqual(counts, {'TR': 81, 'IR': 31, 'EG': 27})
+        self.assertEqual(counts, {'TR': 81, 'IR': 31, 'EG': 27, 'CN': 31})
         self.assertEqual(REGION_CODES['TR']['Istanbul'], 'TR-34')
         self.assertEqual(REGION_CODES['TR']['Duzce'], 'TR-81')
         # Два написания одной провинции Ирана — один субъект.
