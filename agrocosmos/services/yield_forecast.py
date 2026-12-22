@@ -145,19 +145,39 @@ def _skill(pred, anomaly, actual, trend, regions) -> Optional[dict]:
     }
 
 
-def _samples(facts, year: int, trend_window: int) -> tuple[list, list]:
+def _bounded_trend(by_year: dict, year: int, trend_window: int) -> Optional[float]:
+    """Тренд на ``year``, не выходящий за пределы фактов своего окна, если
+    последний факт старше прошлого года.
+
+    Статистика по субъектам других стран приходит с опозданием на год-два.
+    Линейный тренд, продлённый на несколько лет за последний факт, после
+    спада уходит ниже всего, что наблюдалось (Бушир: 0,04 т/га при
+    минимуме 0,5 за десять лет), поэтому его значение ограничивается.
+    """
+    trend = causal_trend(by_year, year, trend_window)
+    window = {y: v for y, v in by_year.items() if year - trend_window <= y < year}
+    if trend is None or year - max(window) < 2:
+        return trend
+    return min(max(trend, min(window.values())), max(window.values()))
+
+
+def _samples(facts, year: int, trend_window: int, bound_trend: bool = False) -> tuple[list, list]:
     """Выборки ``(субъект, год, факт, тренд)``: история (годы до ``year``)
-    и прогнозный год (факт неизвестен — ноль)."""
+    и прогнозный год (факт неизвестен — ноль).
+
+    ``bound_trend`` — ограничивать тренд прогнозного года, см.
+    ``_bounded_trend``."""
     history = [
         (region_id, y, actual, trend)
         for region_id, by_year in facts.items()
         for y, actual in sorted(by_year.items())
         if y < year and (trend := causal_trend(by_year, y, trend_window)) is not None
     ]
+    target_trend = _bounded_trend if bound_trend else causal_trend
     targets = [
         (region_id, year, 0.0, trend)
         for region_id, by_year in sorted(facts.items())
-        if (trend := causal_trend(by_year, year, trend_window)) is not None
+        if (trend := target_trend(by_year, year, trend_window)) is not None
     ]
     return history, targets
 
@@ -370,7 +390,7 @@ def build_forecast(
     истории которых она точнее тренда (остальным — тренд субъекта).
     """
     cutoff = forecast_cutoff(year, forecast_date, season)
-    history, targets = _samples(facts, year, trend_window)
+    history, targets = _samples(facts, year, trend_window, bound_trend=gate_by_region)
     rows = history + targets
     regions, years, actual, trend = (
         (np.array(column) for column in zip(*rows)) if rows else (np.array([]),) * 4

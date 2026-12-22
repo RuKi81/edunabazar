@@ -539,3 +539,26 @@ class RegionalSeasonTests(SimpleTestCase):
         variant = next(v for v in result['cutoffs'][0]['variants'] if v['name'] == 'weather')
         self.assertEqual(variant['feature_names'], ['s_soil_mid', 's_soil_late'])
         self.assertGreater(variant['skill_pct'], 30.0)
+
+
+class BoundedTrendTests(SimpleTestCase):
+    """Тренд, продлённый на годы без факта, не уходит за пределы наблюдений."""
+
+    def _trend(self, history, year, **options):
+        run = build_forecast({1: history}, {}, {}, year, date(year, 12, 1), **options)
+        return run.forecasts[0].trend
+
+    def test_extrapolated_trend_is_kept_within_its_window(self):
+        # Подъём и спад (Бушир): через два года линейный тренд уходит к нулю.
+        history = dict(zip(range(2015, 2025), (2.1, 1.4, 4.0, 1.7, 1.65, 1.5, 0.6, 0.5, 0.9, 0.9)))
+        free = self._trend(history, 2026)
+        self.assertLess(free, 0.2)
+        self.assertEqual(self._trend(history, 2026, gate_by_region=True), 0.5)
+        # Рост: тренд не выше лучшего года окна.
+        rising = {y: 2.0 + 0.2 * (y - 2015) for y in range(2015, 2025)}
+        self.assertAlmostEqual(self._trend(rising, 2026, gate_by_region=True), rising[2024])
+        self.assertGreater(self._trend(rising, 2026), rising[2024])
+
+    def test_trend_one_year_ahead_is_not_bounded(self):
+        rising = {y: 2.0 + 0.2 * (y - 2015) for y in range(2015, 2025)}
+        self.assertAlmostEqual(self._trend(rising, 2025, gate_by_region=True), 4.0)
