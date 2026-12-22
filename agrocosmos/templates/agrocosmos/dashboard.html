@@ -1652,8 +1652,8 @@
       _yieldCropSel.innerHTML =
         '<option value="grains_total">Зерновые (всего)</option>'
         + '<option value="wheat">Пшеница</option>';
-      // По субъектам Турции, Ирана и Египта есть только пшеница.
-      if (['TR', 'IR', 'EG'].indexOf(COUNTRY) !== -1) _yieldCropSel.value = 'wheat';
+      // По субъектам Турции, Ирана, Египта и Китая есть только пшеница.
+      if (['TR', 'IR', 'EG', 'CN'].indexOf(COUNTRY) !== -1) _yieldCropSel.value = 'wheat';
     }
     var _yieldNote = document.getElementById('agro-yield-footnote');
     if (COUNTRY !== 'RU' && _yieldNote) {

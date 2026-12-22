@@ -144,6 +144,9 @@ class RegionalSeason:
 # Уборочные месяцы — как в страновом прогнозе (``yield_country.HARVEST_MONTH``).
 REGIONAL_SEASONS = {
     'TR': RegionalSeason(7), 'IR': RegionalSeason(6), 'EG': RegionalSeason(4),
+    # Китай: на бэктесте погодная модель тренд не обгоняет (пшеница равнины
+    # орошаемая) — сезон задаёт только даты прогноза.
+    'CN': RegionalSeason(6),
 }
 
 

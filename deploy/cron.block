@@ -15,11 +15,11 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 50 5 * 1-9 1 cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py forecast_yield --country-level --in-season --crop grains_total wheat >> /var/log/forecast_yield.log 2>&1
 # Weekly yield forecast for provinces of Turkey (wheat), Mondays April-July at 08:55 Moscow (05:55 UTC): trend + soil moisture where the model beats the province trend; the season total is saved once after July 15
 55 5 * 4-7 1 cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py forecast_yield --country TR --crop wheat >> /var/log/forecast_yield.log 2>&1
-# Trend forecast of wheat for provinces of Turkey, Iran and Egypt at the start of the year, Jan 2 at 09:00 Moscow (06:00 UTC)
-0 6 2 1 * cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web sh -c 'for c in TR IR EG; do python manage.py forecast_yield --country $c --crop wheat; done' >> /var/log/forecast_yield.log 2>&1
-# Season totals of wheat for provinces of Egypt (Apr 16) and Iran (Jun 16) at 09:00 Moscow (06:00 UTC): the weather model does not beat the trend there, so one run per season is enough
+# Trend forecast of wheat for provinces of Turkey, Iran, Egypt and China at the start of the year, Jan 2 at 09:00 Moscow (06:00 UTC)
+0 6 2 1 * cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web sh -c 'for c in TR IR EG CN; do python manage.py forecast_yield --country $c --crop wheat; done' >> /var/log/forecast_yield.log 2>&1
+# Season totals of wheat for provinces of Egypt (Apr 16), Iran and China (Jun 16) at 09:00 Moscow (06:00 UTC): the weather model does not beat the trend there, so one run per season is enough
 0 6 16 4 * cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py forecast_yield --country EG --crop wheat >> /var/log/forecast_yield.log 2>&1
-0 6 16 6 * cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py forecast_yield --country IR --crop wheat >> /var/log/forecast_yield.log 2>&1
+0 6 16 6 * cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web sh -c 'for c in IR CN; do python manage.py forecast_yield --country $c --crop wheat; done' >> /var/log/forecast_yield.log 2>&1
 # Monthly refresh of Kazakhstan regional yield statistics (stat.gov.kz) on the 5th at 06:00 Moscow (03:00 UTC)
 0 3 5 * * cd /opt/edunabazar && docker compose -f docker-compose.prod.yml exec -T web python manage.py import_kazakhstan_yield >> /var/log/import_yield_stats.log 2>&1
 # Daily MODIS monitoring check at 09:00 Moscow (06:00 UTC)
