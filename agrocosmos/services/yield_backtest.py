@@ -128,6 +128,25 @@ def causal_trend(
     return float(at_year)
 
 
+def bounded_trend(
+    history: dict[int, float], year: int,
+    window: int = TREND_WINDOW, min_years: int = MIN_BASELINE_YEARS,
+) -> Optional[float]:
+    """Тренд на ``year``, не выходящий за пределы фактов своего окна, если
+    последний факт старше прошлого года.
+
+    Статистика по субъектам других стран приходит с опозданием на год-два.
+    Линейный тренд, продлённый на несколько лет за последний факт, после
+    спада уходит ниже всего, что наблюдалось (Бушир: 0,04 т/га при
+    минимуме 0,5 за десять лет), поэтому его значение ограничивается.
+    """
+    trend = causal_trend(history, year, window, min_years)
+    values = {y: v for y, v in history.items() if year - window <= y < year}
+    if trend is None or year - max(values) < 2:
+        return trend
+    return min(max(trend, min(values.values())), max(values.values()))
+
+
 def cutoff_doy(year: int, cutoff: str) -> Optional[int]:
     """День года для даты прогноза; ``None`` для ``SEASON_END``."""
     if cutoff == SEASON_END:
@@ -528,6 +547,7 @@ def backtest(
     include_season_end: bool = True,
     variants: Iterable[Variant] = VARIANTS,
     weather_features: Callable = compute_weather_features,
+    fact_lag: int = 1,
 ) -> dict:
     """Бэктест на готовых данных.
 
@@ -542,11 +562,19 @@ def backtest(
     if scheme not in SCHEMES:
         raise ValueError(f'unknown scheme: {scheme}')
 
+    # ``fact_lag`` — на сколько лет последний известный факт старше
+    # прогнозного года (1 — известен прошлый год, как у Росстата).
+    def trend_of(history, year):
+        if fact_lag <= 1:
+            return causal_trend(history, year, trend_window, min_trend_years)
+        known = {y: v for y, v in history.items() if y <= year - fact_lag}
+        return bounded_trend(known, year, trend_window, min_trend_years)
+
     samples = [
         (region_id, year, actual, trend)
         for region_id, history in facts.items()
         for year, actual in sorted(history.items())
-        if (trend := causal_trend(history, year, trend_window, min_trend_years)) is not None
+        if (trend := trend_of(history, year)) is not None
     ]
     trend_all = {'n': 0, 'years': None}
     if samples:

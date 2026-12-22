@@ -89,6 +89,12 @@ class Command(BaseCommand):
             help=f'Сколько лет до прогнозного берётся в тренд (по умолчанию {TREND_WINDOW})',
         )
         parser.add_argument(
+            '--fact-lag', type=int, default=1,
+            help='На сколько лет последний известный факт старше прогнозного года: '
+                 '1 — известен прошлый год (по умолчанию), 2–3 — как у стран, '
+                 'чья статистика опаздывает',
+        )
+        parser.add_argument(
             '--alpha', type=float, default=None,
             help='Фиксированная α ridge; по умолчанию подбирается на обучающих годах',
         )
@@ -142,6 +148,7 @@ class Command(BaseCommand):
             scheme=opts['scheme'],
             trend_window=opts['trend_window'],
             alpha=opts['alpha'],
+            fact_lag=opts['fact_lag'],
         )
 
         self.stdout.write(self.style.MIGRATE_HEADING(

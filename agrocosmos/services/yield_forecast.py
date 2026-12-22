@@ -23,6 +23,13 @@
 оценка «по всем остальным годам» слишком оптимистична. Прогноз с поправкой
 не опускается ниже наименьшей урожайности, которая у субъекта уже была, и
 не поднимается над трендом больше, чем в его лучший год.
+
+Статистика этих стран опаздывает: прогноз на 2026 год опирается на факт
+2024-го. Поэтому точность на истории (правило «модель точнее тренда» и
+интервал) считается там в тех же условиях — с трендом, построенным по
+фактам той же давности, что и у прогноза (``_lagged_trend``). Иначе
+интервал получается уже настоящего: тренд «на год вперёд» точнее тренда
+«на два-три года вперёд».
 """
 from __future__ import annotations
 
@@ -34,7 +41,7 @@ import numpy as np
 
 from agrocosmos.services.countries import DEFAULT_COUNTRY
 from agrocosmos.services.yield_backtest import (
-    SEASON_END, TREND_WINDOW, causal_trend, cutoff_doy, error_metrics,
+    SEASON_END, TREND_WINDOW, bounded_trend, causal_trend, cutoff_doy, error_metrics,
     fold_fit, load_facts, predict_out_of_sample, predict_two_stage,
 )
 from agrocosmos.services.yield_features import (
@@ -126,11 +133,16 @@ def _matrix(features: list) -> tuple[list[str], np.ndarray]:
     return names, X
 
 
-def _skill(pred, anomaly, actual, trend, regions) -> Optional[dict]:
-    """Точность прогноза модели на годах, которых она не видела."""
-    ok = ~np.isnan(pred)
+def _skill(pred, actual, trend, regions) -> Optional[dict]:
+    """Точность прогноза модели на годах, которых она не видела.
+
+    ``trend`` — тренд, каким он был бы в условиях прогноза (``NaN``, где
+    его не построить); от него же считаются ошибки для интервала.
+    """
+    ok = ~np.isnan(pred) & ~np.isnan(trend)
     if ok.sum() < MIN_CI_RESIDUALS:
         return None
+    anomaly = actual - trend
     model = error_metrics((trend + pred)[ok], actual[ok])
     by_trend = error_metrics(trend[ok], actual[ok])
     return {
@@ -145,20 +157,27 @@ def _skill(pred, anomaly, actual, trend, regions) -> Optional[dict]:
     }
 
 
-def _bounded_trend(by_year: dict, year: int, trend_window: int) -> Optional[float]:
-    """Тренд на ``year``, не выходящий за пределы фактов своего окна, если
-    последний факт старше прошлого года.
+def _lagged_trend(facts, history: list, year: int, trend_window: int) -> np.ndarray:
+    """Тренд выборок истории, каким он был бы в условиях прогноза.
 
-    Статистика по субъектам других стран приходит с опозданием на год-два.
-    Линейный тренд, продлённый на несколько лет за последний факт, после
-    спада уходит ниже всего, что наблюдалось (Бушир: 0,04 т/га при
-    минимуме 0,5 за десять лет), поэтому его значение ограничивается.
+    У субъекта, чей последний факт старше прогнозного года на ``k`` лет,
+    тренд каждого прошлого года строится по фактам не новее чем за ``k``
+    лет до него. ``NaN`` — где таких фактов мало.
     """
-    trend = causal_trend(by_year, year, trend_window)
-    window = {y: v for y, v in by_year.items() if year - trend_window <= y < year}
-    if trend is None or year - max(window) < 2:
-        return trend
-    return min(max(trend, min(window.values())), max(window.values()))
+    out = np.full(len(history), np.nan)
+    lag = {
+        region_id: year - max(y for y in by_year if y < year)
+        for region_id, by_year in facts.items() if any(y < year for y in by_year)
+    }
+    for i, (region_id, sample_year, _, trend) in enumerate(history):
+        if lag[region_id] <= 1:
+            out[i] = trend
+            continue
+        known = {y: v for y, v in facts[region_id].items() if y <= sample_year - lag[region_id]}
+        value = bounded_trend(known, sample_year, trend_window)
+        if value is not None:
+            out[i] = value
+    return out
 
 
 def _samples(facts, year: int, trend_window: int, bound_trend: bool = False) -> tuple[list, list]:
@@ -166,14 +185,14 @@ def _samples(facts, year: int, trend_window: int, bound_trend: bool = False) -> 
     и прогнозный год (факт неизвестен — ноль).
 
     ``bound_trend`` — ограничивать тренд прогнозного года, см.
-    ``_bounded_trend``."""
+    ``yield_backtest.bounded_trend``."""
     history = [
         (region_id, y, actual, trend)
         for region_id, by_year in facts.items()
         for y, actual in sorted(by_year.items())
         if y < year and (trend := causal_trend(by_year, y, trend_window)) is not None
     ]
-    target_trend = _bounded_trend if bound_trend else causal_trend
+    target_trend = bounded_trend if bound_trend else causal_trend
     targets = [
         (region_id, year, 0.0, trend)
         for region_id, by_year in sorted(facts.items())
@@ -199,14 +218,18 @@ def _features(rows, cutoff, with_ndvi: bool, series, weather, season=None) -> tu
 
 
 def _evaluate_candidates(X_weather, X_ndvi, regions, years, anomaly, actual, trend) -> dict:
-    """Точность моделей на истории — на годах, которых модель не видела."""
+    """Точность моделей на истории — на годах, которых модель не видела.
+
+    Модель учится на отклонениях ``anomaly`` от обычного тренда, а
+    сравнивается с ``trend`` — трендом условий прогноза.
+    """
     candidates = {}
     if X_weather.shape[1] and len(years):
         pred = predict_out_of_sample(X_weather, anomaly, years, groups=regions, fit_intercept=False)
-        candidates[WEATHER] = _skill(pred, anomaly, actual, trend, regions)
+        candidates[WEATHER] = _skill(pred, actual, trend, regions)
         if X_ndvi.shape[1]:
             pred = predict_two_stage(X_weather, X_ndvi, anomaly, years, groups=regions)
-            candidates[WEATHER_NDVI] = _skill(pred, anomaly, actual, trend, regions)
+            candidates[WEATHER_NDVI] = _skill(pred, actual, trend, regions)
     return {name: c for name, c in candidates.items() if c is not None}
 
 
@@ -229,14 +252,17 @@ def region_skills(chosen: Optional[dict]) -> dict[int, float]:
     return out
 
 
-def _gate_skills(X_weather, regions, years, anomaly) -> dict[int, float]:
-    """Точность погодной модели по субъектам — только по прошлым годам."""
+def _gate_skills(X_weather, regions, years, anomaly, errors) -> dict[int, float]:
+    """Точность погодной модели по субъектам — только по прошлым годам.
+
+    ``errors`` — ошибки тренда в условиях прогноза (``NaN``, где нет).
+    """
     pred = predict_out_of_sample(
         X_weather, anomaly, years, scheme='walk-forward', groups=regions, fit_intercept=False,
     )
-    ok = ~np.isnan(pred)
+    ok = ~np.isnan(pred) & ~np.isnan(errors)
     return region_skills({
-        'regions': regions[ok], 'anomaly': anomaly[ok], 'residuals': (anomaly - pred)[ok],
+        'regions': regions[ok], 'anomaly': errors[ok], 'residuals': (errors - pred)[ok],
     })
 
 
@@ -332,9 +358,13 @@ def _fit(method, weather, ndvi, regions, years, anomaly, is_history):
     return method, correction, completeness, stages
 
 
-def _metrics(method, chosen, years, anomaly, actual, fitted) -> tuple[dict, np.ndarray]:
-    """Метрики модели и остатки для интервала (по истории)."""
-    residuals = chosen['residuals'] if chosen else anomaly
+def _metrics(method, chosen, years, anomaly, actual, fitted, trend_errors) -> tuple[dict, np.ndarray]:
+    """Метрики модели и остатки для интервала (по истории).
+
+    ``trend_errors`` — ошибки тренда в условиях прогноза: остатки, если
+    прогноз остаётся трендом.
+    """
+    residuals = chosen['residuals'] if chosen else trend_errors
     rmse = float(np.sqrt(np.mean(residuals ** 2))) if len(residuals) else 0.0
     spread = float(np.sum((anomaly - anomaly.mean()) ** 2)) if len(anomaly) else 0.0
     mean_actual = chosen['mean_actual'] if chosen else (float(actual.mean()) if len(actual) else 0.0)
@@ -352,7 +382,17 @@ def _metrics(method, chosen, years, anomaly, actual, fitted) -> tuple[dict, np.n
     }, residuals
 
 
-def interval_bounds(residuals, levels, target_levels) -> tuple[np.ndarray, np.ndarray]:
+def _quantile_bounds(errors, symmetric: bool) -> tuple[float, float]:
+    if symmetric:
+        half = float(np.quantile(np.abs(errors), 0.80))
+        return -half, half
+    low, high = np.quantile(errors, [0.10, 0.90])
+    return float(low), float(high)
+
+
+def interval_bounds(
+    residuals, levels, target_levels, symmetric: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
     """Сдвиги границ интервала 80 % для прогнозов с трендом ``target_levels``.
 
     Ошибка растёт с урожайностью, но медленнее её самой: интервал одной
@@ -361,11 +401,17 @@ def interval_bounds(residuals, levels, target_levels) -> tuple[np.ndarray, np.nd
     ошибок берутся по трети выборок с близким уровнем тренда
     (``residuals`` и ``levels`` — ошибки модели на истории и тренд тех же
     выборок). Если ошибок мало — по всем сразу.
+
+    ``symmetric`` — границы ±80-й процентиль модуля ошибки вместо 10-го и
+    90-го процентилей самой ошибки. На коротких и неровных рядах (Иран:
+    подъём и спад за десять лет) хвосты распределения оцениваются плохо, и
+    интервал по процентилям накрывал факт в 55 % случаев вместо 80;
+    симметричный — в 72 %.
     """
     low, high = np.zeros(len(target_levels)), np.zeros(len(target_levels))
     if len(residuals) < 2:
         return low, high
-    low[:], high[:] = np.quantile(residuals, [0.10, 0.90])
+    low[:], high[:] = _quantile_bounds(residuals, symmetric)
     if len(residuals) < MIN_CI_RESIDUALS * N_INTERVAL_GROUPS:
         return low, high
     edges = np.quantile(levels, [k / N_INTERVAL_GROUPS for k in range(1, N_INTERVAL_GROUPS)])
@@ -373,7 +419,7 @@ def interval_bounds(residuals, levels, target_levels) -> tuple[np.ndarray, np.nd
     for k in range(N_INTERVAL_GROUPS):
         errors = residuals[group == k]
         if len(errors) >= MIN_CI_RESIDUALS:
-            low[target_group == k], high[target_group == k] = np.quantile(errors, [0.10, 0.90])
+            low[target_group == k], high[target_group == k] = _quantile_bounds(errors, symmetric)
     return low, high
 
 
@@ -397,6 +443,16 @@ def build_forecast(
     )
     anomaly = actual - trend
     past = np.arange(len(rows)) < len(history)
+    # Тренд истории в условиях прогноза и его ошибки — для оценки точности.
+    eval_trend = (
+        _lagged_trend(facts, history, year, trend_window) if gate_by_region else trend[past]
+    )
+    if (~np.isnan(eval_trend)).sum() < MIN_CI_RESIDUALS:
+        # Истории в условиях прогноза мало — оценка по обычному тренду
+        # лучше, чем интервал по нескольким ошибкам.
+        eval_trend = trend[past]
+    judged = ~np.isnan(eval_trend)
+    trend_errors = (actual[past] - eval_trend)[judged]
 
     with_ndvi = use_ndvi and (
         cutoff == SEASON_END or forecast_date >= _dt.date(year, *NDVI_FROM))
@@ -406,23 +462,26 @@ def build_forecast(
 
     candidates = _evaluate_candidates(
         weather_matrix[1][past], ndvi_matrix[1][past],
-        regions[past], years[past], anomaly[past], actual[past], trend[past],
+        regions[past], years[past], anomaly[past], actual[past], eval_trend,
     )
     method, correction, completeness, stages = _fit(
         _choose(candidates), weather_matrix, ndvi_matrix, regions, years, anomaly, past,
     )
     metrics, residuals = _metrics(
         method, candidates.get(method), years[past], anomaly[past], actual[past], correction[past],
+        trend_errors,
     )
     chosen = candidates.get(method)
     low, high = interval_bounds(
-        residuals, chosen['levels'] if chosen else trend[past], trend[~past],
+        residuals, chosen['levels'] if chosen else eval_trend[judged], trend[~past],
+        symmetric=gate_by_region,
     )
 
     skills, trend_only = {}, set()
     if gate_by_region and method != TREND:
         skills = _gate_skills(
-            weather_matrix[1][past], regions[past], years[past], anomaly[past])
+            weather_matrix[1][past], regions[past], years[past], anomaly[past],
+            actual[past] - eval_trend)
         trend_only = {
             int(r) for r in regions[~past] if skills.get(int(r), -np.inf) < MIN_SKILL_PCT
         }
@@ -430,7 +489,7 @@ def build_forecast(
         method, rows, len(history), trend, correction, completeness,
         (low, high),
         # Интервал прогноза по тренду — по ошибкам тренда, а не модели.
-        interval_bounds(anomaly[past], trend[past], trend[~past]),
+        interval_bounds(trend_errors, eval_trend[judged], trend[~past], symmetric=gate_by_region),
         trend_only, (weather_features, ndvi_features),
         _history_limits(facts, year, history) if gate_by_region else {},
     )

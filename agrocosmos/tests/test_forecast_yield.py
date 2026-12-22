@@ -562,3 +562,70 @@ class BoundedTrendTests(SimpleTestCase):
     def test_trend_one_year_ahead_is_not_bounded(self):
         rising = {y: 2.0 + 0.2 * (y - 2015) for y in range(2015, 2025)}
         self.assertAlmostEqual(self._trend(rising, 2025, gate_by_region=True), 4.0)
+
+
+class FactLagTests(SimpleTestCase):
+    """Точность на истории считается в условиях прогноза: факт опаздывает."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        rng = np.random.default_rng(3)
+        # Урожайность «гуляет» вокруг уровня: чем старше факт, тем хуже тренд.
+        cls.full = {}
+        for rid in range(1, 13):
+            level, series = 3.0, {}
+            for year in range(1995, YEAR + 1):
+                level += rng.normal(scale=0.25)
+                series[year] = level + rng.normal(scale=0.1)
+            cls.full[rid] = series
+
+    def _run(self, last_fact, **options):
+        facts = {rid: {y: v for y, v in h.items() if y <= last_fact} for rid, h in self.full.items()}
+        return build_forecast(facts, {}, {}, YEAR, date(YEAR, 12, 1), **options)
+
+    @staticmethod
+    def _width(run):
+        return float(np.mean([f.ci_upper - f.ci_lower for f in run.forecasts]))
+
+    def test_interval_widens_when_facts_are_late(self):
+        fresh = self._run(YEAR - 1, gate_by_region=True)
+        late = self._run(YEAR - 3, gate_by_region=True)
+        self.assertGreater(self._width(late), 1.25 * self._width(fresh))
+        # Без учёта опоздания интервал от давности факта почти не зависит.
+        naive = self._run(YEAR - 3)
+        self.assertLess(self._width(naive), 1.1 * self._width(self._run(YEAR - 1)))
+        self.assertGreater(late.metrics['rmse_cv'], 1.2 * fresh.metrics['rmse_cv'])
+
+    def test_lagged_trend_uses_facts_of_the_same_age(self):
+        from agrocosmos.services.yield_forecast import _lagged_trend, _samples
+        facts = {1: {y: v for y, v in self.full[1].items() if y <= YEAR - 2}}
+        history, _ = _samples(facts, YEAR, 10)
+        lagged = _lagged_trend(facts, history, YEAR, 10)
+        sample_year = history[-1][1]
+        expected = build_forecast(
+            {1: {y: v for y, v in facts[1].items() if y <= sample_year - 2}}, {}, {},
+            sample_year, date(sample_year, 12, 1), gate_by_region=True,
+        ).forecasts[0].trend
+        self.assertAlmostEqual(lagged[-1], expected)
+        self.assertNotAlmostEqual(lagged[-1], history[-1][3])
+        # Факт прошлого года известен — тренд истории обычный.
+        fresh = {1: {y: v for y, v in self.full[1].items() if y <= YEAR - 1}}
+        history, _ = _samples(fresh, YEAR, 10)
+        np.testing.assert_allclose(_lagged_trend(fresh, history, YEAR, 10), [h[3] for h in history])
+
+    def test_symmetric_interval(self):
+        errors = np.concatenate([np.full(80, -0.1), np.full(20, 1.0)])
+        levels, targets = np.ones(100), np.ones(2)
+        low, high = interval_bounds(errors, levels, targets, symmetric=True)
+        self.assertEqual((low[0], high[0]), (-high[0], high[0]))
+        self.assertGreater(high[0], 0.1)
+        low, high = interval_bounds(errors, levels, targets)
+        self.assertAlmostEqual(low[0], -0.1)
+
+    def test_backtest_with_fact_lag(self):
+        from agrocosmos.services.yield_backtest import backtest
+        fresh = backtest(self.full, {}, None)['trend_all']
+        late = backtest(self.full, {}, None, fact_lag=3)['trend_all']
+        self.assertGreater(late['rmse'], 1.2 * fresh['rmse'])
+        self.assertLess(late['n'], fresh['n'])
